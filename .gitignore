@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Environment variables & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+!env.example
+
+# Google Service Account / OAuth credentials (NEVER commit)
+service-account*.json
+*service-account*.json
+eq14-*.json
+oauth-client*.json
+*-key.json
+*.pem
+
+# Logs & runtime artifacts
+logs/
+*.log
+npm-debug.log*
+.DS_Store
+coverage/
+uploads/*
+!uploads/.gitkeep

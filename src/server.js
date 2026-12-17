@@ -1,0 +1,123 @@
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import { z } from "zod";
+import { ensureDatabaseReady } from "./config/db.js";
+import authRouter from "./routes/auth.js";
+import publicRouter from "./routes/public.js";
+import adminRouter from "./routes/admin.js";
+
+const app = express();
+const port = Number(process.env.PORT || "4000");
+
+app.set("trust proxy", 1);
+app.use(
+  helmet({
+    frameguard: { action: "deny" },
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        baseUri: ["'none'"],
+        frameAncestors: ["'none'"],
+        frameSrc: ["'none'"],
+        objectSrc: ["'none'"],
+      },
+    },
+  })
+);
+
+const allowedOrigins = (
+  process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:3001"
+)
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error("Origin not allowed by CORS"));
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
+const standardJsonParser = express.json({ limit: "64kb" });
+app.use((req, res, next) => {
+  if (req.path === "/api/admin/storage/upload") {
+    return next();
+  }
+  return standardJsonParser(req, res, next);
+});
+
+function extractErrorInfo(err) {
+  const nested = Array.isArray(err?.errors) && err.errors.length > 0 ? err.errors[0] : null;
+  const code = String(err?.code || nested?.code || "");
+  const message =
+    (err instanceof Error && err.message) ||
+    (nested instanceof Error && nested.message) ||
+    (code ? `Database connection error (${code})` : "Internal server error");
+  return { code, message };
+}
+
+const DB_OFFLINE_CODES = new Set([
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "ECONNRESET",
+  "EAI_AGAIN",
+]);
+
+app.get("/api/health", async (_req, res) => {
+  try {
+    const dbMeta = await ensureDatabaseReady();
+    res.json({
+      ok: true,
+      status: "healthy",
+      database: "google-sheets",
+      spreadsheetId: dbMeta.spreadsheetId || "",
+      serviceAccount: dbMeta.clientEmail || "",
+    });
+  } catch (error) {
+    const { message } = extractErrorInfo(error);
+    res.status(503).json({
+      ok: false,
+      status: "degraded",
+      error: message,
+    });
+  }
+});
+
+app.use("/api/v1/auth", authRouter);
+app.use("/api/public", publicRouter);
+app.use("/api/admin", adminRouter);
+
+app.use((err, _req, res, _next) => {
+  void _next;
+  if (err instanceof z.ZodError) {
+    return res.status(400).json({
+      ok: false,
+      error: err.issues[0]?.message || "Validation failed.",
+    });
+  }
+
+  const { code, message: rawMessage } = extractErrorInfo(err);
+  if (DB_OFFLINE_CODES.has(code)) {
+    return res.status(503).json({
+      ok: false,
+      error: `Google Sheets database API is temporarily unreachable (${code}). Retry shortly.`,
+    });
+  }
+
+  const status = rawMessage.includes("CORS") ? 403 : 500;
+  return res.status(status).json({ ok: false, error: rawMessage });
+});
+
+app.listen(port, () => {
+  console.log(`EQ14 Express Backend running on http://localhost:${port}`);
+});

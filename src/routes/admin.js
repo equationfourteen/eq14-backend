@@ -1,0 +1,993 @@
+import express, { Router } from "express";
+import { z } from "zod";
+import {
+  appendAuditEntry,
+  clearAllVisitorTelemetry,
+  createAdminUserRow,
+  createCatalogItemRow,
+  deleteAdminUserRow,
+  deleteCatalogItemRow,
+  deleteSubmissionRow,
+  deleteVisitorSessionById,
+  ensureDatabaseReady,
+  exportFullDatabaseSnapshot,
+  fetchAllAdminData,
+  fetchSeoInsights,
+  findAdminUserByEmail,
+  findAdminUserById,
+  getSeoConfig,
+  listAdminUsers,
+  saveAdminSettings,
+  saveSeoConfig,
+  saveSiteContentSections,
+  updateAdminUserRow,
+  updateCatalogItemRow,
+  updateSubmissionRow,
+  upsertKeywordMetrics,
+} from "../config/db.js";
+import { getGoogleAuthMetadata } from "../config/googleAuth.js";
+import { deleteDriveFile, inspectDriveStorage, uploadFileToDrive } from "../config/googleDrive.js";
+import { hashPassword, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
+import { requireAdmin, requirePermission } from "../middleware/auth.js";
+
+const router = Router();
+router.use(requireAdmin);
+
+router.get("/bootstrap", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    const force = req.query.fresh === "1";
+    const pool = await ensureDatabaseReady(force);
+    const state = await fetchAllAdminData(pool, req.adminUser);
+    return res.json({ ok: true, state });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+function registerSubmissionResource(pathSegment, tableName, allowedStatuses, labelNoun, writePerm) {
+  const patchSchema = z.object({
+    status: z.enum(allowedStatuses).optional(),
+    notes: z.string().max(4000).optional(),
+  });
+
+  router.patch(`/${pathSegment}/:id`, requirePermission(writePerm), async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      const body = patchSchema.parse(req.body);
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+
+      if (body.status !== undefined) {
+        await updateSubmissionRow(tableName, id, { status: body.status });
+        await appendAuditEntry(pool, actor, `Updated ${labelNoun} ${id} status to ${body.status}`, id);
+      }
+      if (body.notes !== undefined) {
+        await updateSubmissionRow(tableName, id, { notes: body.notes });
+        await appendAuditEntry(pool, actor, `Saved note on ${labelNoun} ${id}`, id);
+      }
+      return res.json({ ok: true });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.delete(`/${pathSegment}/:id`, requirePermission(writePerm), async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+      await deleteSubmissionRow(tableName, id);
+      await appendAuditEntry(pool, actor, `Removed ${labelNoun} ${id}`, id);
+      return res.json({ ok: true });
+    } catch (error) {
+      return next(error);
+    }
+  });
+}
+
+registerSubmissionResource(
+  "inquiries",
+  "training_inquiries",
+  ["New", "In Review", "Proposal Sent", "Confirmed", "Archived"],
+  "inquiry",
+  "inquiries:write"
+);
+
+registerSubmissionResource(
+  "messages",
+  "general_inquiries",
+  ["New", "Replied", "Archived"],
+  "contact message",
+  "messages:write"
+);
+
+registerSubmissionResource(
+  "events",
+  "event_inquiries",
+  ["New", "Scoping", "Venue Hold", "Confirmed", "Archived"],
+  "event",
+  "events:write"
+);
+
+registerSubmissionResource(
+  "faculty",
+  "resource_applications",
+  ["Pending Review", "Shortlisted", "Interviewed", "Onboarded", "Declined"],
+  "applicant",
+  "faculty:write"
+);
+
+const createCatalogSchema = z.object({
+  division: z.enum(["Corporate Training", "Corporate Canvas"]),
+  code: z.string().trim().min(1).max(16),
+  title: z.string().trim().min(2).max(240),
+  trackOrCategory: z.string().trim().min(1).max(120),
+  formatOrScope: z.string().trim().min(1).max(160),
+  summary: z.string().trim().min(4).max(2000),
+  featured: z.boolean().default(false),
+  status: z.enum(["Active", "Draft", "Paused"]).default("Draft"),
+});
+
+const patchCatalogSchema = createCatalogSchema.partial();
+
+router.post("/catalog", requirePermission("catalog:write"), async (req, res, next) => {
+  try {
+    const body = createCatalogSchema.parse(req.body);
+    const id = `cat-${Date.now().toString().slice(-5)}`;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    await createCatalogItemRow({ id, ...body });
+    await appendAuditEntry(pool, actor, `Created ${body.division} catalog item`, body.title);
+    return res.status(201).json({ ok: true, id });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/catalog/:id", requirePermission("catalog:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = patchCatalogSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    await updateCatalogItemRow(id, body);
+    await appendAuditEntry(pool, actor, `Updated catalog item ${id}`, body.title ?? id);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/catalog/:id", requirePermission("catalog:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    await deleteCatalogItemRow(id);
+    await appendAuditEntry(pool, actor, `Deleted catalog item ${id}`, id);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const contentSchema = z.object({
+  hero: z.object({
+    headlineLines: z.array(z.string().trim().min(1).max(80)).min(1).max(4),
+    supportingCopy: z.string().trim().min(10).max(500),
+    primaryCtaLabel: z.string().trim().min(2).max(60),
+    secondaryCtaLabel: z.string().trim().min(2).max(60),
+  }),
+  about: z.object({
+    eyebrow: z.string().trim().min(2).max(60),
+    title: z.string().trim().min(4).max(160),
+    statementParagraphs: z.array(z.string().trim().min(10).max(800)).min(1).max(4),
+    visionTitle: z.string().trim().min(4).max(160),
+    visionBody: z.string().trim().min(10).max(500),
+    missionTitle: z.string().trim().min(4).max(160),
+    missionBody: z.string().trim().min(10).max(500),
+  }),
+  contact: z.object({
+    email: z.string().trim().email().max(254),
+    phone: z.string().trim().min(7).max(32),
+    address: z.string().trim().min(4).max(200),
+  }),
+});
+
+router.put("/content", requirePermission("content:write"), async (req, res, next) => {
+  try {
+    const body = contentSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    await saveSiteContentSections(body);
+    await appendAuditEntry(pool, actor, "Published website content", "Hero / About / Contact");
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const settingsSchema = z.object({
+  contactEmail: z.string().trim().email().max(254),
+  webhookEndpoint: z.string().trim().max(500),
+  enableHoneypot: z.boolean(),
+  rateLimitSeconds: z.number().int().min(3).max(120),
+  maintenanceBanner: z.boolean(),
+  maintenanceMessage: z.string().trim().max(500),
+});
+
+router.put("/settings", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const body = settingsSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    await saveAdminSettings(body);
+    await appendAuditEntry(pool, actor, "Updated security & portal settings", body.contactEmail);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/visitors/:sessionId", requirePermission("visitors:write"), async (req, res, next) => {
+  try {
+    const { sessionId } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    await deleteVisitorSessionById(sessionId);
+    await appendAuditEntry(pool, actor, "Deleted visitor session log", sessionId);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/visitors", requirePermission("visitors:write"), async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    await clearAllVisitorTelemetry();
+    await appendAuditEntry(pool, actor, "Cleared all visitor activity logs", "visitor_sessions");
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const ROLE_ENUM = z.enum([
+  "super_admin",
+  "operations_manager",
+  "content_editor",
+  "analyst_viewer",
+  "custom",
+]);
+
+const createUserSchema = z.object({
+  fullName: z.string().trim().min(2).max(160),
+  email: z.string().trim().email().max(254),
+  passcode: z.string().min(8).max(200),
+  roleName: ROLE_ENUM.default("custom"),
+  permissions: z.array(z.string().max(64)).default([]),
+  isActive: z.boolean().default(true),
+});
+
+const patchUserSchema = z.object({
+  fullName: z.string().trim().min(2).max(160).optional(),
+  roleName: ROLE_ENUM.optional(),
+  permissions: z.array(z.string().max(64)).optional(),
+  isActive: z.boolean().optional(),
+  passcode: z.string().min(8).max(200).optional(),
+});
+
+router.get("/users", requirePermission("iam:manage"), async (_req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const users = await listAdminUsers(pool);
+    return res.json({ ok: true, users });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/users", requirePermission("iam:manage"), async (req, res, next) => {
+  try {
+    const body = createUserSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Main Administrator";
+    const normalizedEmail = body.email.toLowerCase();
+
+    const existing = await findAdminUserByEmail(pool, normalizedEmail);
+    if (existing) {
+      return res.status(409).json({ ok: false, error: "An admin user with this email already exists." });
+    }
+
+    const resolvedPerms =
+      body.roleName === "custom"
+        ? normalizePermissions(body.permissions)
+        : resolveRolePermissions(body.roleName, body.permissions);
+
+    const id = `USR-${Date.now().toString().slice(-5)}`;
+    const passwordHash = hashPassword(body.passcode);
+
+    await createAdminUserRow({
+      id,
+      full_name: body.fullName,
+      email: normalizedEmail,
+      password_hash: passwordHash,
+      role_name: body.roleName,
+      permissions: JSON.stringify(body.roleName === "super_admin" ? ["*"] : resolvedPerms),
+      is_active: body.isActive ? "1" : "0",
+      is_root: "0",
+      last_login_at: "",
+      created_by: actor,
+      created_at: new Date().toISOString(),
+    });
+
+    await appendAuditEntry(pool, actor, `Created IAM user (${body.roleName})`, normalizedEmail);
+    const created = await findAdminUserById(pool, id);
+    return res.status(201).json({ ok: true, id, user: created });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/users/:id", requirePermission("iam:manage"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = patchUserSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Main Administrator";
+
+    const target = await findAdminUserById(pool, id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: "IAM user not found." });
+    }
+
+    if (target.isRoot) {
+      if (body.isActive === false) {
+        return res.status(400).json({ ok: false, error: "Cannot suspend the primary Main Admin." });
+      }
+      if (body.roleName && body.roleName !== "super_admin") {
+        return res.status(400).json({ ok: false, error: "Main Admin role cannot be downgraded." });
+      }
+    }
+
+    const patch = {};
+
+    if (body.fullName !== undefined) {
+      patch.full_name = body.fullName;
+    }
+
+    if (body.roleName !== undefined || body.permissions !== undefined) {
+      const nextRole = target.isRoot ? "super_admin" : body.roleName ?? target.roleName;
+      const nextPerms =
+        nextRole === "super_admin"
+          ? ["*"]
+          : nextRole === "custom"
+            ? normalizePermissions(body.permissions ?? target.permissions)
+            : resolveRolePermissions(nextRole, body.permissions);
+
+      patch.role_name = nextRole;
+      patch.permissions = JSON.stringify(nextPerms);
+    }
+
+    if (body.isActive !== undefined && !target.isRoot) {
+      if (target.id === req.adminUser?.id && body.isActive === false) {
+        return res.status(400).json({ ok: false, error: "Cannot suspend your own active session." });
+      }
+      patch.is_active = body.isActive ? "1" : "0";
+    }
+
+    if (body.passcode !== undefined) {
+      patch.password_hash = hashPassword(body.passcode);
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await updateAdminUserRow(id, patch);
+      await appendAuditEntry(pool, actor, "Updated IAM permissions / status", target.email);
+    }
+
+    const updated = await findAdminUserById(pool, id);
+    return res.json({ ok: true, user: updated });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/users/:id", requirePermission("iam:manage"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Main Administrator";
+
+    const target = await findAdminUserById(pool, id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: "IAM user not found." });
+    }
+    if (target.isRoot) {
+      return res.status(400).json({ ok: false, error: "Primary Main Admin account cannot be deleted." });
+    }
+    if (target.id === req.adminUser?.id) {
+      return res.status(400).json({ ok: false, error: "Cannot delete your own active account." });
+    }
+
+    await deleteAdminUserRow(id);
+    await appendAuditEntry(pool, actor, "Deleted IAM user", target.email);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// =========================================================================
+// GOOGLE DRIVE STORAGE & SNAPSHOT BACKUPS
+// =========================================================================
+
+router.get("/storage/drive", requirePermission("settings:read"), async (_req, res, next) => {
+  try {
+    const authMeta = getGoogleAuthMetadata();
+    const drive = await inspectDriveStorage();
+    return res.json({
+      ok: true,
+      spreadsheetId: authMeta.spreadsheetId,
+      drive,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/storage/backup", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const snapshot = await exportFullDatabaseSnapshot();
+    const fileName = `eq14-sheets-backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    const serialized = JSON.stringify(snapshot, null, 2);
+
+    const uploaded = await uploadFileToDrive({
+      fileName,
+      mimeType: "application/json",
+      content: serialized,
+      subfolder: "BACKUPS",
+    });
+
+    if (uploaded.ok) {
+      await appendAuditEntry(pool, actor, "Saved database backup to Google Drive", fileName);
+      return res.json({ ok: true, mode: "drive", file: uploaded.file });
+    }
+
+    await appendAuditEntry(pool, actor, "Exported database snapshot JSON", fileName);
+    return res.json({
+      ok: true,
+      mode: "download",
+      quotaWarning: uploaded.error,
+      fileName,
+      snapshot,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const uploadDriveSchema = z.object({
+  fileName: z.string().trim().min(1).max(200),
+  mimeType: z.string().trim().min(3).max(120),
+  subfolder: z.string().trim().max(60).optional().default("MEDIA"),
+  dataBase64: z.string().trim().min(4).max(28 * 1024 * 1024),
+});
+
+const ALLOWED_UPLOAD_MIME_PREFIXES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "application/pdf",
+  "application/json",
+  "text/plain",
+  "text/csv",
+];
+
+router.post(
+  "/storage/upload",
+  requirePermission("settings:write"),
+  express.json({ limit: "25mb" }),
+  async (req, res, next) => {
+    try {
+      const body = uploadDriveSchema.parse(req.body);
+      if (!ALLOWED_UPLOAD_MIME_PREFIXES.includes(body.mimeType.toLowerCase())) {
+        return res.status(400).json({
+          ok: false,
+          error: `Unsupported file type (${body.mimeType}). Allowed: JPEG, PNG, WebP, GIF, AVIF, PDF, JSON, TXT, CSV.`,
+        });
+      }
+
+      const rawBase64 = body.dataBase64.includes(",")
+        ? body.dataBase64.split(",").pop() || ""
+        : body.dataBase64;
+      const buffer = Buffer.from(rawBase64, "base64");
+      if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+        return res.status(400).json({
+          ok: false,
+          error: "File size must be between 1 byte and 15 MB.",
+        });
+      }
+
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+      const uploaded = await uploadFileToDrive({
+        fileName: body.fileName.replace(/[\\/:*?"<>|]/g, "_"),
+        mimeType: body.mimeType,
+        content: buffer,
+        subfolder: body.subfolder,
+      });
+
+      if (!uploaded.ok) {
+        return res.status(uploaded.quotaExceeded ? 403 : 500).json({
+          ok: false,
+          quotaExceeded: Boolean(uploaded.quotaExceeded),
+          error: uploaded.error,
+        });
+      }
+
+      await appendAuditEntry(pool, actor, "Uploaded file to Google Drive", uploaded.file.name);
+      return res.status(201).json({ ok: true, file: uploaded.file });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.delete("/storage/files/:fileId", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const { fileId } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const deleted = await deleteDriveFile(fileId);
+    if (!deleted.ok) {
+      return res.status(deleted.status).json({ ok: false, error: "Failed to remove Google Drive file." });
+    }
+    await appendAuditEntry(pool, actor, "Removed Google Drive file", fileId);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// =========================================================================
+// SEO, AEO & GEO MANAGEMENT, RANKING SYNC & LIVE MARKET TRENDS
+// =========================================================================
+
+const keywordItemSchema = z.object({
+  keyword: z.string().trim().min(1).max(200),
+  status: z.enum(["active", "performing", "underperforming", "paused"]).default("active"),
+  source: z.enum(["manual", "gsc", "utm", "trend", "referrer"]).default("manual"),
+  impressions: z.number().int().min(0).default(0),
+  clicks: z.number().int().min(0).default(0),
+  position: z.number().nullable().default(null),
+  ctr: z.number().min(0).default(0),
+  replacedFrom: z.string().max(200).optional(),
+  updatedAt: z.string().max(64).default(() => new Date().toISOString()),
+});
+
+const seoPageSchema = z.object({
+  path: z.string().trim().min(1).max(255),
+  label: z.string().trim().min(1).max(120),
+  title: z.string().trim().min(1).max(180),
+  description: z.string().trim().min(10).max(600),
+  ogTitle: z.string().trim().min(1).max(180),
+  ogDescription: z.string().trim().min(10).max(600),
+  ogImage: z.string().trim().min(1).max(400),
+  indexable: z.boolean().default(true),
+  follow: z.boolean().default(true),
+  priority: z.number().min(0).max(1).default(0.8),
+  changeFrequency: z.enum(["always", "hourly", "daily", "weekly", "monthly", "yearly", "never"]).default("monthly"),
+  keywords: z.array(keywordItemSchema).max(60),
+});
+
+const faqItemSchema = z.object({
+  question: z.string().trim().min(5).max(300),
+  answer: z.string().trim().min(10).max(2000),
+});
+
+const faqCollectionSchema = z.object({
+  eyebrow: z.string().trim().min(2).max(100),
+  heading: z.string().trim().min(2).max(160),
+  subheading: z.string().trim().min(4).max(400),
+  path: z.string().trim().min(1).max(120),
+  items: z.array(faqItemSchema).max(25),
+});
+
+const seoConfigSchema = z.object({
+  pages: z.array(seoPageSchema).min(1).max(30),
+  aeo: z.object({
+    organization: z.object({
+      name: z.string().trim().min(1).max(120),
+      legalName: z.string().trim().min(1).max(160),
+      slogan: z.string().trim().min(1).max(200),
+      description: z.string().trim().min(10).max(600),
+      email: z.string().trim().email().max(254),
+      phone: z.string().trim().min(5).max(40),
+      streetAddress: z.string().trim().min(2).max(200),
+      addressLocality: z.string().trim().min(2).max(100),
+      addressCountry: z.string().trim().min(2).max(10),
+      areaServed: z.string().trim().min(2).max(160),
+    }),
+    faqs: z.object({
+      home: faqCollectionSchema,
+      training: faqCollectionSchema,
+      canvas: faqCollectionSchema,
+    }),
+  }),
+  geo: z.object({
+    llmsTxt: z.string().trim().min(20).max(32000),
+    aiCrawlers: z.array(
+      z.object({
+        userAgent: z.string().trim().min(1).max(100),
+        allow: z.boolean(),
+      })
+    ).max(40),
+    rebuildWebhookUrl: z.string().trim().max(500).default(""),
+  }),
+  gscConfig: z.object({
+    connected: z.boolean().default(false),
+    siteUrl: z.string().trim().min(4).max(255).default("https://equation14.com/"),
+    lastSyncedAt: z.string().max(64).default(""),
+  }).optional(),
+});
+
+function reconcileKeywordsWithMetrics(seoConfig, metricRows) {
+  const byKeyword = new Map();
+  for (const row of metricRows) {
+    const key = String(row.keyword || "").trim().toLowerCase();
+    if (!key) continue;
+    const prev = byKeyword.get(key);
+    if (!prev) {
+      byKeyword.set(key, { ...row });
+    } else {
+      prev.impressions += Number(row.impressions || 0);
+      prev.clicks += Number(row.clicks || 0);
+      if (row.position !== null && row.position !== undefined) {
+        prev.position =
+          prev.position === null
+            ? Number(row.position)
+            : Number(((prev.position + Number(row.position)) / 2).toFixed(2));
+      }
+      prev.ctr = prev.impressions > 0 ? Number((prev.clicks / prev.impressions).toFixed(4)) : 0;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextPages = seoConfig.pages.map((page) => ({
+    ...page,
+    keywords: page.keywords.map((kw) => {
+      const m = byKeyword.get(kw.keyword.trim().toLowerCase());
+      if (!m) {
+        if (kw.status === "paused") return kw;
+        return metricRows.length > 0 && kw.clicks === 0 && kw.impressions === 0
+          ? { ...kw, status: "underperforming", updatedAt: nowIso }
+          : kw;
+      }
+      const isPerforming = m.clicks >= 1 || (m.impressions >= 15 && (m.position ?? 99) <= 20);
+      return {
+        ...kw,
+        source: m.source || "gsc",
+        impressions: Number(m.impressions || 0),
+        clicks: Number(m.clicks || 0),
+        position: m.position !== null && m.position !== undefined ? Number(m.position) : null,
+        ctr: Number(m.ctr || 0),
+        status: kw.status === "paused" ? "paused" : isPerforming ? "performing" : "underperforming",
+        updatedAt: nowIso,
+      };
+    }),
+  }));
+
+  return { ...seoConfig, pages: nextPages };
+}
+
+router.put("/seo", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const body = seoConfigSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const saved = await saveSeoConfig(pool, body);
+    await appendAuditEntry(pool, actor, "Published SEO, AEO & GEO settings", "seo_config");
+    return res.json({ ok: true, seoConfig: saved });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/seo/insights", requirePermission("seo:read"), async (_req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    const pool = await ensureDatabaseReady();
+    const insights = await fetchSeoInsights(pool);
+    return res.json({ ok: true, insights });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const importGscSchema = z.object({
+  replaceExisting: z.boolean().default(false),
+  rows: z.array(
+    z.object({
+      keyword: z.string().trim().min(1).max(200),
+      pagePath: z.string().trim().max(255).optional().default("/"),
+      impressions: z.number().min(0).default(0),
+      clicks: z.number().min(0).default(0),
+      ctr: z.number().min(0).optional(),
+      position: z.number().min(0).nullable().optional(),
+    })
+  ).min(1).max(1000),
+});
+
+router.post("/seo/import-gsc", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const body = importGscSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const normalizedRows = body.rows.map((r) => {
+      let path = r.pagePath || "/";
+      if (path.startsWith("http://") || path.startsWith("https://")) {
+        try {
+          path = new URL(path).pathname || "/";
+        } catch {
+          path = "/";
+        }
+      }
+      return {
+        keyword: r.keyword,
+        pagePath: path,
+        source: "gsc",
+        impressions: r.impressions,
+        clicks: r.clicks,
+        ctr: r.ctr ?? (r.impressions > 0 ? r.clicks / r.impressions : 0),
+        position: r.position ?? null,
+      };
+    });
+
+    const importedCount = await upsertKeywordMetrics(pool, normalizedRows, body.replaceExisting);
+    const currentSeo = await getSeoConfig(pool);
+    const reconciled = reconcileKeywordsWithMetrics(currentSeo, normalizedRows);
+    reconciled.gscConfig = {
+      ...(reconciled.gscConfig || {}),
+      connected: true,
+      siteUrl: reconciled.gscConfig?.siteUrl || "https://equation14.com/",
+      lastSyncedAt: new Date().toISOString(),
+    };
+    const savedSeo = await saveSeoConfig(pool, reconciled);
+    const insights = await fetchSeoInsights(pool);
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Imported ${importedCount} GSC ranking keywords`,
+      savedSeo.gscConfig?.siteUrl || "equation14.com"
+    );
+    return res.json({ ok: true, importedCount, seoConfig: savedSeo, insights });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const gscSyncSchema = z.object({
+  siteUrl: z.string().trim().url().default("https://equation14.com/"),
+  accessToken: z.string().trim().min(10).max(4000).optional(),
+  days: z.number().int().min(1).max(90).default(28),
+});
+
+router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const body = gscSyncSchema.parse(req.body);
+    const token = body.accessToken || process.env.GSC_ACCESS_TOKEN || "";
+    if (!token) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          "No Google Search Console OAuth access token provided. Paste a GSC OAuth token or use CSV import.",
+      });
+    }
+
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - body.days);
+    const fmt = (d) => d.toISOString().slice(0, 10);
+
+    const apiUrl = `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+      body.siteUrl
+    )}/searchAnalytics/query`;
+
+    const response = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        startDate: fmt(start),
+        endDate: fmt(end),
+        dimensions: ["query", "page"],
+        rowLimit: 250,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      return res.status(response.status).json({
+        ok: false,
+        error: `Google Search Console API returned ${response.status}: ${errText.slice(0, 200)}`,
+      });
+    }
+
+    const gscJson = await response.json();
+    const rawRows = Array.isArray(gscJson?.rows) ? gscJson.rows : [];
+    const parsedRows = rawRows.map((row) => {
+      const query = String(row.keys?.[0] || "").trim();
+      let pagePath;
+      try {
+        pagePath = new URL(String(row.keys?.[1] || "https://equation14.com/")).pathname || "/";
+      } catch {
+        pagePath = "/";
+      }
+      return {
+        keyword: query,
+        pagePath,
+        source: "gsc",
+        clicks: Number(row.clicks || 0),
+        impressions: Number(row.impressions || 0),
+        ctr: Number(row.ctr || 0),
+        position: Number(row.position || 0),
+      };
+    });
+
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const importedCount = await upsertKeywordMetrics(pool, parsedRows, true);
+    const currentSeo = await getSeoConfig(pool);
+    const reconciled = reconcileKeywordsWithMetrics(currentSeo, parsedRows);
+    reconciled.gscConfig = {
+      connected: true,
+      siteUrl: body.siteUrl,
+      lastSyncedAt: new Date().toISOString(),
+    };
+    const savedSeo = await saveSeoConfig(pool, reconciled);
+    const insights = await fetchSeoInsights(pool);
+    await appendAuditEntry(pool, actor, `Synced ${importedCount} GSC queries via API`, body.siteUrl);
+
+    return res.json({ ok: true, importedCount, seoConfig: savedSeo, insights });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const trendsQuerySchema = z.object({
+  seeds: z.array(z.string().trim().min(2).max(120)).min(1).max(8),
+  country: z.enum(["in", "us", "gb", "ae", "sg"]).default("in"),
+});
+
+router.post("/seo/trends", requirePermission("seo:read"), async (req, res, next) => {
+  try {
+    const body = trendsQuerySchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const seoConfig = await getSeoConfig(pool);
+
+    const existingKeywords = new Set();
+    for (const page of seoConfig.pages) {
+      for (const kw of page.keywords) {
+        if (kw.status !== "paused") {
+          existingKeywords.add(kw.keyword.trim().toLowerCase());
+        }
+      }
+    }
+
+    const suggestions = [];
+    const seenTerms = new Set();
+
+    await Promise.all(
+      body.seeds.map(async (seed) => {
+        try {
+          const url = `https://suggestqueries.google.com/complete/search?client=firefox&gl=${encodeURIComponent(
+            body.country
+          )}&hl=en&q=${encodeURIComponent(seed)}`;
+          const resp = await fetch(url, {
+            headers: { "User-Agent": "EQ14-SEO-Discovery/1.0" },
+            signal: AbortSignal.timeout(7000),
+          });
+          if (!resp.ok) return;
+          const payload = await resp.json();
+          const list = Array.isArray(payload?.[1]) ? payload[1] : [];
+          list.forEach((rawTerm, idx) => {
+            const term = String(rawTerm || "").trim();
+            if (!term) return;
+            const norm = term.toLowerCase();
+            if (seenTerms.has(norm)) return;
+            seenTerms.add(norm);
+            suggestions.push({
+              keyword: term,
+              seed,
+              rankOrder: idx + 1,
+              alreadyTargeted: existingKeywords.has(norm),
+              source: `Google Suggest (${body.country.toUpperCase()})`,
+            });
+          });
+        } catch {
+          // Skip transient seed lookup error gracefully
+        }
+      })
+    );
+
+    return res.json({
+      ok: true,
+      country: body.country,
+      fetchedAt: new Date().toISOString(),
+      suggestions: suggestions.sort((a, b) => a.rankOrder - b.rankOrder),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+function isSafePublicHttpsUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+router.post("/seo/trigger-rebuild", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const seoConfig = await getSeoConfig(pool);
+    const webhookUrl = seoConfig.geo?.rebuildWebhookUrl || "";
+    if (!webhookUrl) {
+      return res.status(400).json({
+        ok: false,
+        error: "No static deploy webhook URL configured in GEO settings.",
+      });
+    }
+    if (!isSafePublicHttpsUrl(webhookUrl)) {
+      return res.status(400).json({
+        ok: false,
+        error: "Deploy webhook must be a valid public HTTPS URL.",
+      });
+    }
+
+    const resp = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger: "eq14-admin-seo-sync", timestamp: new Date().toISOString() }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const actor = req.adminUser?.email || "Admin Desk";
+    await appendAuditEntry(pool, actor, "Triggered static SEO rebuild webhook", `HTTP ${resp.status}`);
+    return res.json({ ok: resp.ok, status: resp.status });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+export default router;

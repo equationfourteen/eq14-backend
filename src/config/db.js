@@ -1,0 +1,1027 @@
+import { DEFAULT_SEO_CONFIG, DEFAULT_SETTINGS, DEFAULT_SITE_CONTENT } from "./defaults.js";
+import { hashPassword, hasUserPermission, normalizePermissions } from "./permissions.js";
+import { getGoogleAuthMetadata } from "./googleAuth.js";
+import {
+  decodeChunkedPayload,
+  deleteTabRowsWhere,
+  encodeChunkedPayload,
+  exportFullDatabaseSnapshot,
+  getCachedRows,
+  insertTabRow,
+  loadAllTabsFromSheet,
+  replaceAllTabRows,
+  updateTabRowByKey,
+  upsertTabRow,
+} from "./sheetsDb.js";
+
+let initPromise = null;
+let initializedOnce = false;
+
+function boolFlag(val) {
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes";
+}
+
+function normalizePagePath(raw) {
+  const s = String(raw || "/").trim().split("?")[0].split("#")[0];
+  if (!s || s === "/") return "/";
+  const withLead = s.startsWith("/") ? s : `/${s}`;
+  return withLead.endsWith("/") ? withLead : `${withLead}/`;
+}
+
+export function normalizeSeoConfig(raw) {
+  const fallback = DEFAULT_SEO_CONFIG;
+  if (!raw || typeof raw !== "object") return fallback;
+
+  const pagesInput = Array.isArray(raw.pages) ? raw.pages : fallback.pages;
+  const pagesByPath = new Map();
+  for (const def of fallback.pages) {
+    pagesByPath.set(def.path, def);
+  }
+  const mergedPages = fallback.pages.map((def) => {
+    const incoming = pagesInput.find((p) => normalizePagePath(p?.path) === def.path);
+    if (!incoming || typeof incoming !== "object") return def;
+    return {
+      ...def,
+      ...incoming,
+      path: def.path,
+      keywords: Array.isArray(incoming.keywords) ? incoming.keywords : def.keywords,
+    };
+  });
+  for (const p of pagesInput) {
+    const norm = normalizePagePath(p?.path);
+    if (norm && !pagesByPath.has(norm) && typeof p?.title === "string") {
+      mergedPages.push({
+        path: norm,
+        label: String(p.label || norm),
+        title: String(p.title),
+        description: String(p.description || ""),
+        ogTitle: String(p.ogTitle || p.title),
+        ogDescription: String(p.ogDescription || p.description || ""),
+        ogImage: String(p.ogImage || "/images/canvas-events-hero.jpg"),
+        indexable: p.indexable !== false,
+        follow: p.follow !== false,
+        priority: Number(p.priority ?? 0.7),
+        changeFrequency: String(p.changeFrequency || "monthly"),
+        keywords: Array.isArray(p.keywords) ? p.keywords : [],
+      });
+    }
+  }
+
+  return {
+    pages: mergedPages,
+    aeo: {
+      organization: {
+        ...fallback.aeo.organization,
+        ...(raw.aeo?.organization || {}),
+      },
+      faqs: {
+        home: raw.aeo?.faqs?.home?.items ? raw.aeo.faqs.home : fallback.aeo.faqs.home,
+        training: raw.aeo?.faqs?.training?.items ? raw.aeo.faqs.training : fallback.aeo.faqs.training,
+        canvas: raw.aeo?.faqs?.canvas?.items ? raw.aeo.faqs.canvas : fallback.aeo.faqs.canvas,
+      },
+    },
+    geo: {
+      llmsTxt:
+        typeof raw.geo?.llmsTxt === "string" && raw.geo.llmsTxt.trim().length > 20
+          ? raw.geo.llmsTxt
+          : fallback.geo.llmsTxt,
+      aiCrawlers: Array.isArray(raw.geo?.aiCrawlers)
+        ? raw.geo.aiCrawlers
+        : fallback.geo.aiCrawlers,
+      rebuildWebhookUrl:
+        typeof raw.geo?.rebuildWebhookUrl === "string" ? raw.geo.rebuildWebhookUrl.trim() : "",
+    },
+    gscConfig: {
+      ...fallback.gscConfig,
+      ...(raw.gscConfig || {}),
+    },
+  };
+}
+
+async function seedDefaultsIfNeeded() {
+  const existingUsers = getCachedRows("admin_users");
+  const rootEmail = (process.env.ADMIN_EMAIL || "admin@equation14.com").trim().toLowerCase();
+  const rootPass = (process.env.ADMIN_PASSCODE || "EQ14-Operations").trim();
+  const hasRoot = existingUsers.some(
+    (u) => String(u.email).trim().toLowerCase() === rootEmail || boolFlag(u.is_root)
+  );
+  if (!hasRoot) {
+    await insertTabRow("admin_users", {
+      id: "USR-ROOT",
+      full_name: "Main Administrator",
+      email: rootEmail,
+      password_hash: hashPassword(rootPass),
+      role_name: "super_admin",
+      permissions: JSON.stringify(["*"]),
+      is_active: "1",
+      is_root: "1",
+      last_login_at: "",
+      created_by: "System",
+      created_at: new Date().toISOString(),
+    });
+  }
+
+  const existingSettings = getCachedRows("admin_settings");
+  if (existingSettings.length === 0) {
+    await insertTabRow("admin_settings", {
+      id: "1",
+      contact_email: DEFAULT_SETTINGS.contactEmail,
+      webhook_endpoint: DEFAULT_SETTINGS.webhookEndpoint,
+      enable_honeypot: DEFAULT_SETTINGS.enableHoneypot ? "1" : "0",
+      rate_limit_seconds: String(DEFAULT_SETTINGS.rateLimitSeconds),
+      maintenance_banner: DEFAULT_SETTINGS.maintenanceBanner ? "1" : "0",
+      maintenance_message: DEFAULT_SETTINGS.maintenanceMessage,
+    });
+  }
+
+  const existingContent = getCachedRows("site_content");
+  const contentKeys = new Set(existingContent.map((r) => String(r.section_key)));
+  const defaults = [
+    ["hero", DEFAULT_SITE_CONTENT.hero],
+    ["about", DEFAULT_SITE_CONTENT.about],
+    ["contact", DEFAULT_SITE_CONTENT.contact],
+    ["seo_config", DEFAULT_SEO_CONFIG],
+  ];
+  for (const [key, payload] of defaults) {
+    if (!contentKeys.has(key)) {
+      const encoded = encodeChunkedPayload(JSON.stringify(payload));
+      await insertTabRow("site_content", {
+        section_key: key,
+        ...encoded,
+        updated_at: new Date().toISOString(),
+      });
+    }
+  }
+}
+
+export async function ensureDatabaseReady(forceReload = false) {
+  if (initializedOnce && !forceReload) {
+    await loadAllTabsFromSheet(false);
+    return { provider: "google-sheets", ...getGoogleAuthMetadata() };
+  }
+
+  if (!initPromise || forceReload) {
+    initPromise = (async () => {
+      await loadAllTabsFromSheet(forceReload);
+      if (!initializedOnce) {
+        await seedDefaultsIfNeeded();
+        initializedOnce = true;
+      }
+      return { provider: "google-sheets", ...getGoogleAuthMetadata() };
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+
+  return initPromise;
+}
+
+export async function appendAuditEntry(_store, actor, action, target) {
+  const id = `AUD-${Date.now().toString().slice(-4)}-${Math.floor(10 + Math.random() * 89)}`;
+  await insertTabRow("audit_log", {
+    id,
+    timestamp: new Date().toISOString(),
+    actor: String(actor).slice(0, 80),
+    action: String(action).slice(0, 255),
+    target: String(target).slice(0, 240),
+  });
+}
+
+// =========================================================================
+// SUBMISSIONS CRUD
+// =========================================================================
+
+export async function createGeneralInquiry(record) {
+  await insertTabRow("general_inquiries", {
+    id: record.id,
+    full_name: record.fullName,
+    phone: record.phone,
+    email: record.email,
+    message: record.message,
+    status: "New",
+    notes: "",
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function createTrainingInquiry(record) {
+  await insertTabRow("training_inquiries", {
+    id: record.id,
+    full_name: record.fullName,
+    company: record.company,
+    email: record.email,
+    phone: record.phone,
+    designation: record.designation,
+    industry: record.industry,
+    employees: record.employees,
+    training_required: record.trainingRequired,
+    topics: record.topics,
+    training_mode: record.trainingMode,
+    location: record.location,
+    expected_date: record.expectedDate,
+    duration: record.duration,
+    message: record.message,
+    status: "New",
+    notes: "",
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function createEventInquiry(record) {
+  await insertTabRow("event_inquiries", {
+    id: record.id,
+    full_name: record.fullName,
+    company: record.company,
+    email: record.email,
+    phone: record.phone,
+    designation: record.designation,
+    event_type: record.eventType,
+    attendees: record.attendees,
+    preferred_date: record.preferredDate,
+    location: record.location,
+    duration: record.duration,
+    budget_range: record.budgetRange,
+    message: record.message,
+    status: "New",
+    notes: "",
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function createResourceApplication(record) {
+  await insertTabRow("resource_applications", {
+    id: record.id,
+    full_name: record.fullName,
+    email: record.email,
+    mobile: record.mobile,
+    current_location: record.currentLocation,
+    current_designation: record.currentDesignation,
+    current_organization: record.currentOrganization,
+    total_experience: record.totalExperience,
+    training_experience: record.trainingExperience,
+    expertise: record.expertise,
+    topics: record.topics,
+    industries: record.industries,
+    engagement_type: record.engagementType,
+    training_mode: record.trainingMode,
+    availability: record.availability,
+    linkedin: record.linkedin,
+    resume_file_name: record.resumeFileName,
+    bio: record.bio,
+    status: "Pending Review",
+    notes: "",
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function updateSubmissionRow(tabName, id, patch) {
+  await updateTabRowByKey(tabName, "id", id, patch);
+}
+
+export async function deleteSubmissionRow(tabName, id) {
+  await deleteTabRowsWhere(tabName, (r) => String(r.id) === String(id));
+}
+
+// =========================================================================
+// CATALOG & SITE CONTENT & SETTINGS
+// =========================================================================
+
+export async function createCatalogItemRow(item) {
+  await insertTabRow("catalog_items", {
+    id: item.id,
+    division: item.division,
+    code: item.code,
+    title: item.title,
+    track_or_category: item.trackOrCategory,
+    format_or_scope: item.formatOrScope,
+    summary: item.summary,
+    featured: item.featured ? "1" : "0",
+    status: item.status,
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function updateCatalogItemRow(id, patch) {
+  const dbPatch = {};
+  if (patch.division !== undefined) dbPatch.division = patch.division;
+  if (patch.code !== undefined) dbPatch.code = patch.code;
+  if (patch.title !== undefined) dbPatch.title = patch.title;
+  if (patch.trackOrCategory !== undefined) dbPatch.track_or_category = patch.trackOrCategory;
+  if (patch.formatOrScope !== undefined) dbPatch.format_or_scope = patch.formatOrScope;
+  if (patch.summary !== undefined) dbPatch.summary = patch.summary;
+  if (patch.status !== undefined) dbPatch.status = patch.status;
+  if (patch.featured !== undefined) dbPatch.featured = patch.featured ? "1" : "0";
+  await updateTabRowByKey("catalog_items", "id", id, dbPatch);
+}
+
+export async function deleteCatalogItemRow(id) {
+  await deleteTabRowsWhere("catalog_items", (r) => String(r.id) === String(id));
+}
+
+export async function saveSiteContentSections(sectionsObj) {
+  const now = new Date().toISOString();
+  for (const [key, payload] of Object.entries(sectionsObj)) {
+    const encoded = encodeChunkedPayload(JSON.stringify(payload));
+    await upsertTabRow("site_content", "section_key", {
+      section_key: key,
+      ...encoded,
+      updated_at: now,
+    });
+  }
+}
+
+export async function saveAdminSettings(body) {
+  await upsertTabRow("admin_settings", "id", {
+    id: "1",
+    contact_email: body.contactEmail,
+    webhook_endpoint: body.webhookEndpoint,
+    enable_honeypot: body.enableHoneypot ? "1" : "0",
+    rate_limit_seconds: String(body.rateLimitSeconds),
+    maintenance_banner: body.maintenanceBanner ? "1" : "0",
+    maintenance_message: body.maintenanceMessage,
+  });
+}
+
+// =========================================================================
+// VISITOR TELEMETRY & SEO ATTRIBUTION
+// =========================================================================
+
+export async function recordVisitorHit(
+  _store,
+  {
+    sessionId,
+    viewId,
+    pagePath,
+    pageTitle,
+    referrer,
+    timeSpentSeconds,
+    consentGiven,
+    ipAddress,
+    country,
+    city,
+    deviceType,
+    browser,
+    os,
+    userAgent,
+    utmSource = "",
+    utmMedium = "",
+    utmCampaign = "",
+    utmTerm = "",
+    searchQuery = "",
+  }
+) {
+  const nowIso = new Date().toISOString();
+
+  await upsertTabRow(
+    "visitor_page_views",
+    "id",
+    {
+      id: viewId,
+      session_id: sessionId,
+      page_path: pagePath,
+      page_title: pageTitle,
+      time_spent_seconds: String(timeSpentSeconds),
+      viewed_at: nowIso,
+    },
+    { deferSheetSync: true }
+  );
+
+  const sessionViews = getCachedRows("visitor_page_views").filter(
+    (v) => String(v.session_id) === String(sessionId)
+  );
+  const pageCount = Math.max(1, sessionViews.length);
+  const totalTime = sessionViews.reduce(
+    (sum, v) => sum + Number(v.time_spent_seconds || 0),
+    0
+  );
+
+  const existingSession = getCachedRows("visitor_sessions").find(
+    (s) => String(s.session_id) === String(sessionId)
+  );
+
+  await upsertTabRow(
+    "visitor_sessions",
+    "session_id",
+    {
+      session_id: sessionId,
+      ip_address:
+        ipAddress && ipAddress !== "unknown"
+          ? ipAddress
+          : existingSession?.ip_address || ipAddress,
+      country: country || existingSession?.country || "",
+      city: city || existingSession?.city || "",
+      device_type: existingSession?.device_type || deviceType,
+      browser: existingSession?.browser || browser,
+      os: existingSession?.os || os,
+      user_agent: existingSession?.user_agent || userAgent,
+      referrer: existingSession?.referrer || referrer,
+      landing_page: existingSession?.landing_page || pagePath,
+      last_page: pagePath,
+      page_count: String(pageCount),
+      total_time_seconds: String(totalTime),
+      lead_id: existingSession?.lead_id || "",
+      lead_type: existingSession?.lead_type || "",
+      lead_name: existingSession?.lead_name || "",
+      lead_email: existingSession?.lead_email || "",
+      lead_phone: existingSession?.lead_phone || "",
+      lead_company: existingSession?.lead_company || "",
+      consent_given: consentGiven ? "1" : "0",
+      first_seen_at: existingSession?.first_seen_at || nowIso,
+      last_seen_at: nowIso,
+      utm_source: existingSession?.utm_source || utmSource,
+      utm_medium: existingSession?.utm_medium || utmMedium,
+      utm_campaign: existingSession?.utm_campaign || utmCampaign,
+      utm_term: existingSession?.utm_term || utmTerm,
+      search_query: existingSession?.search_query || searchQuery,
+    },
+    { deferSheetSync: true }
+  );
+
+  const capturedTerm = (searchQuery || utmTerm || "").trim().slice(0, 200);
+  if (capturedTerm && timeSpentSeconds === 0) {
+    const cleanPath = normalizePagePath(pagePath);
+    const metricId = `kw-live-${Buffer.from(`${cleanPath}::${capturedTerm.toLowerCase()}`)
+      .toString("base64url")
+      .slice(0, 48)}`;
+    const existingMetric = getCachedRows("seo_keyword_metrics").find(
+      (m) => String(m.id) === metricId
+    );
+    await upsertTabRow(
+      "seo_keyword_metrics",
+      "id",
+      {
+        id: metricId,
+        keyword: capturedTerm,
+        page_path: cleanPath,
+        source: searchQuery ? "referrer" : "utm",
+        impressions: String(Number(existingMetric?.impressions || 0) + 1),
+        clicks: String(Number(existingMetric?.clicks || 0) + 1),
+        avg_position: existingMetric?.avg_position || "",
+        ctr: "1",
+        last_seen_at: nowIso,
+        updated_at: nowIso,
+      },
+      { deferSheetSync: true }
+    );
+  }
+}
+
+export async function linkVisitorLead(_store, sessionId, lead) {
+  if (!sessionId) return;
+  await updateTabRowByKey("visitor_sessions", "session_id", sessionId, {
+    lead_id: String(lead.id || "").slice(0, 32),
+    lead_type: String(lead.leadType || "").slice(0, 32),
+    lead_name: String(lead.fullName || "").slice(0, 160),
+    lead_email: String(lead.email || "").slice(0, 254),
+    lead_phone: String(lead.phone || "").slice(0, 32),
+    lead_company: String(lead.company || "").slice(0, 160),
+    last_seen_at: new Date().toISOString(),
+  });
+}
+
+export async function deleteVisitorSessionById(sessionId) {
+  await deleteTabRowsWhere("visitor_page_views", (v) => String(v.session_id) === String(sessionId));
+  await deleteTabRowsWhere("visitor_sessions", (s) => String(s.session_id) === String(sessionId));
+}
+
+export async function clearAllVisitorTelemetry() {
+  await replaceAllTabRows("visitor_page_views", []);
+  await replaceAllTabRows("visitor_sessions", []);
+}
+
+// =========================================================================
+// SEO, AEO & GEO CONFIG + INSIGHTS
+// =========================================================================
+
+function parseSiteContentRows(rows) {
+  const result = {
+    hero: DEFAULT_SITE_CONTENT.hero,
+    about: DEFAULT_SITE_CONTENT.about,
+    contact: DEFAULT_SITE_CONTENT.contact,
+  };
+  for (const row of rows) {
+    try {
+      const key = String(row.section_key);
+      if (key !== "hero" && key !== "about" && key !== "contact") continue;
+      const parsed = JSON.parse(decodeChunkedPayload(row));
+      if (parsed) result[key] = parsed;
+    } catch {
+      // Keep default fallback
+    }
+  }
+  return result;
+}
+
+function parseSeoConfigRow(rows) {
+  for (const row of rows) {
+    if (String(row.section_key) === "seo_config") {
+      try {
+        return normalizeSeoConfig(JSON.parse(decodeChunkedPayload(row)));
+      } catch {
+        return DEFAULT_SEO_CONFIG;
+      }
+    }
+  }
+  return DEFAULT_SEO_CONFIG;
+}
+
+export async function getSeoConfig() {
+  await ensureDatabaseReady();
+  return parseSeoConfigRow(getCachedRows("site_content"));
+}
+
+export async function saveSeoConfig(_store, seoConfig) {
+  const normalized = normalizeSeoConfig(seoConfig);
+  const encoded = encodeChunkedPayload(JSON.stringify(normalized));
+  await upsertTabRow("site_content", "section_key", {
+    section_key: "seo_config",
+    ...encoded,
+    updated_at: new Date().toISOString(),
+  });
+  return normalized;
+}
+
+export async function upsertKeywordMetrics(_store, rows, replaceGsc = false) {
+  await ensureDatabaseReady();
+  const existing = replaceGsc
+    ? getCachedRows("seo_keyword_metrics").filter((r) => String(r.source) !== "gsc")
+    : [...getCachedRows("seo_keyword_metrics")];
+
+  const byId = new Map(existing.map((r) => [String(r.id), r]));
+  const nowIso = new Date().toISOString();
+  let count = 0;
+
+  for (const item of rows) {
+    const keyword = String(item.keyword || "").trim().slice(0, 200);
+    if (!keyword) continue;
+    const pagePath = normalizePagePath(item.pagePath || "/");
+    const source = item.source === "utm" || item.source === "referrer" ? item.source : "gsc";
+    const id = `kw-${source}-${Buffer.from(`${pagePath}::${keyword.toLowerCase()}`)
+      .toString("base64url")
+      .slice(0, 48)}`;
+    const impressions = Math.max(0, Math.round(Number(item.impressions || 0)));
+    const clicks = Math.max(0, Math.round(Number(item.clicks || 0)));
+    const position =
+      item.position !== null && item.position !== undefined && Number.isFinite(Number(item.position))
+        ? Number(Number(item.position).toFixed(2))
+        : null;
+    const ctr =
+      Number.isFinite(Number(item.ctr)) && Number(item.ctr) > 0
+        ? Number(Number(item.ctr).toFixed(4))
+        : impressions > 0
+          ? Number((clicks / impressions).toFixed(4))
+          : 0;
+
+    byId.set(id, {
+      id,
+      keyword,
+      page_path: pagePath,
+      source,
+      impressions: String(impressions),
+      clicks: String(clicks),
+      avg_position: position !== null ? String(position) : "",
+      ctr: String(ctr),
+      last_seen_at: nowIso,
+      updated_at: nowIso,
+    });
+    count += 1;
+  }
+
+  await replaceAllTabRows("seo_keyword_metrics", [...byId.values()]);
+  return count;
+}
+
+function classifyReferrerChannel(rawRef) {
+  const ref = String(rawRef || "").trim().toLowerCase();
+  if (!ref || ref === "direct") return "Direct";
+  if (ref.includes("perplexity.ai")) return "Perplexity AI (GEO)";
+  if (ref.includes("chatgpt.com") || ref.includes("chat.openai.com")) return "ChatGPT Search (GEO)";
+  if (ref.includes("claude.ai")) return "Claude (GEO)";
+  if (ref.includes("gemini.google") || ref.includes("bard.google")) return "Gemini (GEO)";
+  if (ref.includes("google.")) return "Google Search (SEO)";
+  if (ref.includes("bing.com")) return "Bing Search (SEO)";
+  if (ref.includes("duckduckgo.com")) return "DuckDuckGo (SEO)";
+  if (ref.includes("linkedin.com") || ref.includes("lnkd.in")) return "LinkedIn";
+  if (ref.includes("whatsapp") || ref.includes("wa.me")) return "WhatsApp";
+  return "Referral / Other";
+}
+
+export async function fetchSeoInsights() {
+  const metricRows = [...getCachedRows("seo_keyword_metrics")].sort(
+    (a, b) =>
+      Number(b.clicks || 0) - Number(a.clicks || 0) ||
+      Number(b.impressions || 0) - Number(a.impressions || 0)
+  );
+  const sessionRows = [...getCachedRows("visitor_sessions")].slice(-1000).reverse();
+  const pageViewRows = [...getCachedRows("visitor_page_views")].slice(-3000).reverse();
+
+  const channelMap = new Map();
+  const landingLeadMap = new Map();
+  const capturedQueriesMap = new Map();
+
+  for (const s of sessionRows) {
+    const channel = classifyReferrerChannel(s.referrer);
+    const entry = channelMap.get(channel) || { channel, sessions: 0, leads: 0 };
+    entry.sessions += 1;
+    if (s.lead_id) entry.leads += 1;
+    channelMap.set(channel, entry);
+
+    const lp = normalizePagePath(s.landing_page || "/");
+    if (s.lead_id) {
+      landingLeadMap.set(lp, (landingLeadMap.get(lp) || 0) + 1);
+    }
+
+    const q = String(s.search_query || s.utm_term || "").trim();
+    if (q) {
+      const qKey = `${lp}::${q.toLowerCase()}`;
+      const existingQ = capturedQueriesMap.get(qKey) || {
+        query: q,
+        pagePath: lp,
+        source: s.search_query ? "Search Referrer" : `UTM (${s.utm_source || "term"})`,
+        hits: 0,
+        leads: 0,
+      };
+      existingQ.hits += 1;
+      if (s.lead_id) existingQ.leads += 1;
+      capturedQueriesMap.set(qKey, existingQ);
+    }
+  }
+
+  const pageMap = new Map();
+  for (const pv of pageViewRows) {
+    const path = normalizePagePath(pv.page_path || "/");
+    const row = pageMap.get(path) || { pagePath: path, views: 0, totalTimeSeconds: 0, leads: 0 };
+    row.views += 1;
+    row.totalTimeSeconds += Number(pv.time_spent_seconds || 0);
+    row.leads = landingLeadMap.get(path) || 0;
+    pageMap.set(path, row);
+  }
+
+  return {
+    keywordMetrics: metricRows.slice(0, 300).map((r) => ({
+      id: String(r.id),
+      keyword: String(r.keyword),
+      pagePath: String(r.page_path),
+      source: String(r.source),
+      impressions: Number(r.impressions || 0),
+      clicks: Number(r.clicks || 0),
+      position: r.avg_position ? Number(r.avg_position) : null,
+      ctr: Number(r.ctr || 0),
+      lastSeenAt: r.last_seen_at || new Date().toISOString(),
+    })),
+    referrerBreakdown: [...channelMap.values()].sort((a, b) => b.sessions - a.sessions),
+    pagePerformance: [...pageMap.values()]
+      .map((p) => ({
+        pagePath: p.pagePath,
+        views: p.views,
+        avgTimeSeconds: p.views > 0 ? Math.round(p.totalTimeSeconds / p.views) : 0,
+        leads: p.leads,
+      }))
+      .sort((a, b) => b.views - a.views),
+    capturedQueries: [...capturedQueriesMap.values()].sort((a, b) => b.hits - a.hits),
+    totalTrackedSessions: sessionRows.length,
+  };
+}
+
+// =========================================================================
+// WEEKLY VELOCITY & IAM ADMIN USERS
+// =========================================================================
+
+export async function fetchWeeklyVelocity() {
+  const countByDay = (rows) => {
+    const map = new Map();
+    for (const r of rows) {
+      const key = String(r.created_at || "").slice(0, 10);
+      if (key) map.set(key, (map.get(key) ?? 0) + 1);
+    }
+    return map;
+  };
+
+  const tMap = countByDay(getCachedRows("training_inquiries"));
+  const eMap = countByDay(getCachedRows("event_inquiries"));
+  const fMap = countByDay(getCachedRows("resource_applications"));
+
+  const points = [];
+  const today = new Date();
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - offset);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const dateKey = `${yyyy}-${mm}-${dd}`;
+    points.push({
+      dateKey,
+      label: d.toLocaleDateString("en-US", { weekday: "short" }),
+      training: tMap.get(dateKey) ?? 0,
+      events: eMap.get(dateKey) ?? 0,
+      faculty: fMap.get(dateKey) ?? 0,
+    });
+  }
+  return points;
+}
+
+export function parseAdminUserRow(row, includeSecrets = false) {
+  if (!row) return null;
+  let perms;
+  try {
+    const parsed = JSON.parse(String(row.permissions || "[]"));
+    perms = Array.isArray(parsed) && parsed.includes("*")
+      ? ["*"]
+      : normalizePermissions(parsed);
+  } catch {
+    perms = [];
+  }
+  const base = {
+    id: String(row.id),
+    fullName: String(row.full_name),
+    email: String(row.email),
+    roleName: String(row.role_name || "custom"),
+    permissions: perms,
+    isActive: boolFlag(row.is_active),
+    isRoot: boolFlag(row.is_root),
+    lastLoginAt: row.last_login_at ? String(row.last_login_at) : "",
+    createdBy: String(row.created_by || ""),
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+  if (includeSecrets) {
+    return { ...base, passwordHash: String(row.password_hash || "") };
+  }
+  return base;
+}
+
+export async function findAdminUserByEmail(_store, email) {
+  const norm = String(email || "").trim().toLowerCase();
+  const row = getCachedRows("admin_users").find(
+    (u) => String(u.email || "").trim().toLowerCase() === norm
+  );
+  return parseAdminUserRow(row, true);
+}
+
+export async function findAdminUserById(_store, id) {
+  const row = getCachedRows("admin_users").find((u) => String(u.id) === String(id));
+  return parseAdminUserRow(row, false);
+}
+
+export async function listAdminUsers() {
+  return [...getCachedRows("admin_users")]
+    .sort((a, b) => Number(boolFlag(b.is_root)) - Number(boolFlag(a.is_root)))
+    .map((r) => parseAdminUserRow(r, false));
+}
+
+export async function createAdminUserRow(userRow) {
+  await insertTabRow("admin_users", userRow);
+}
+
+export async function updateAdminUserRow(id, patch) {
+  await updateTabRowByKey("admin_users", "id", id, patch);
+}
+
+export async function deleteAdminUserRow(id) {
+  await deleteTabRowsWhere("admin_users", (r) => String(r.id) === String(id));
+}
+
+export async function recordAdminLoginTimestamp(id) {
+  await updateTabRowByKey("admin_users", "id", id, {
+    last_login_at: new Date().toISOString(),
+  });
+}
+
+// =========================================================================
+// BOOTSTRAP & PUBLIC AGGREGATORS
+// =========================================================================
+
+function sortByCreatedDesc(rows) {
+  return [...rows].sort((a, b) =>
+    String(b.created_at || "").localeCompare(String(a.created_at || ""))
+  );
+}
+
+export async function fetchAllAdminData(_store, currentUser = null) {
+  await ensureDatabaseReady(false);
+  const canRead = (perm) => !currentUser || hasUserPermission(currentUser, perm);
+
+  const trainingRows = canRead("inquiries:read")
+    ? sortByCreatedDesc(getCachedRows("training_inquiries"))
+    : [];
+  const generalRows = canRead("messages:read")
+    ? sortByCreatedDesc(getCachedRows("general_inquiries"))
+    : [];
+  const eventRows = canRead("events:read")
+    ? sortByCreatedDesc(getCachedRows("event_inquiries"))
+    : [];
+  const facultyRows = canRead("faculty:read")
+    ? sortByCreatedDesc(getCachedRows("resource_applications"))
+    : [];
+  const catalogRows = canRead("catalog:read") ? [...getCachedRows("catalog_items")] : [];
+  const contentRows =
+    canRead("content:read") || canRead("seo:read") ? getCachedRows("site_content") : [];
+  const settingsRow = getCachedRows("admin_settings")[0] || null;
+  const auditRows =
+    canRead("overview:view") || canRead("iam:manage")
+      ? [...getCachedRows("audit_log")].reverse().slice(0, 40)
+      : [];
+  const visitorRows = canRead("visitors:read")
+    ? [...getCachedRows("visitor_sessions")]
+        .sort((a, b) => String(b.last_seen_at || "").localeCompare(String(a.last_seen_at || "")))
+        .slice(0, 200)
+    : [];
+  const pageViewRows = canRead("visitors:read")
+    ? [...getCachedRows("visitor_page_views")].slice(-800)
+    : [];
+
+  const adminUsers = canRead("iam:manage") ? await listAdminUsers() : [];
+  const weeklyVelocity = canRead("overview:view") ? await fetchWeeklyVelocity() : [];
+  const seoInsights = canRead("seo:read") ? await fetchSeoInsights() : null;
+
+  const pageViewsBySession = new Map();
+  for (const pv of pageViewRows) {
+    const sid = String(pv.session_id);
+    const list = pageViewsBySession.get(sid) ?? [];
+    list.push({
+      id: String(pv.id),
+      pagePath: String(pv.page_path),
+      pageTitle: String(pv.page_title ?? ""),
+      timeSpentSeconds: Number(pv.time_spent_seconds || 0),
+      viewedAt: String(pv.viewed_at || new Date().toISOString()),
+    });
+    pageViewsBySession.set(sid, list);
+  }
+
+  return {
+    trainingInquiries: trainingRows.map((r) => ({
+      id: String(r.id),
+      fullName: String(r.full_name),
+      company: String(r.company),
+      email: String(r.email),
+      phone: String(r.phone),
+      designation: String(r.designation),
+      industry: String(r.industry),
+      employees: String(r.employees),
+      trainingRequired: String(r.training_required),
+      topics: String(r.topics),
+      trainingMode: String(r.training_mode),
+      location: String(r.location ?? ""),
+      expectedDate: String(r.expected_date),
+      duration: String(r.duration),
+      message: String(r.message ?? ""),
+      status: String(r.status),
+      notes: String(r.notes ?? ""),
+      createdAt: String(r.created_at || new Date().toISOString()),
+    })),
+    generalInquiries: generalRows.map((r) => ({
+      id: String(r.id),
+      fullName: String(r.full_name),
+      phone: String(r.phone),
+      email: String(r.email),
+      message: String(r.message ?? ""),
+      status: String(r.status),
+      notes: String(r.notes ?? ""),
+      createdAt: String(r.created_at || new Date().toISOString()),
+    })),
+    eventInquiries: eventRows.map((r) => ({
+      id: String(r.id),
+      fullName: String(r.full_name),
+      company: String(r.company),
+      email: String(r.email),
+      phone: String(r.phone),
+      designation: String(r.designation ?? ""),
+      eventType: String(r.event_type),
+      attendees: String(r.attendees),
+      preferredDate: String(r.preferred_date),
+      location: String(r.location),
+      duration: String(r.duration ?? ""),
+      budgetRange: String(r.budget_range ?? ""),
+      message: String(r.message),
+      status: String(r.status),
+      notes: String(r.notes ?? ""),
+      createdAt: String(r.created_at || new Date().toISOString()),
+    })),
+    resourceApplications: facultyRows.map((r) => ({
+      id: String(r.id),
+      fullName: String(r.full_name),
+      email: String(r.email),
+      mobile: String(r.mobile),
+      currentLocation: String(r.current_location),
+      currentDesignation: String(r.current_designation),
+      currentOrganization: String(r.current_organization ?? ""),
+      totalExperience: String(r.total_experience),
+      trainingExperience: String(r.training_experience ?? ""),
+      expertise: String(r.expertise),
+      topics: String(r.topics),
+      industries: String(r.industries ?? ""),
+      engagementType: String(r.engagement_type),
+      trainingMode: String(r.training_mode),
+      availability: String(r.availability),
+      linkedin: String(r.linkedin ?? ""),
+      resumeFileName: String(r.resume_file_name ?? ""),
+      bio: String(r.bio),
+      status: String(r.status),
+      notes: String(r.notes ?? ""),
+      createdAt: String(r.created_at || new Date().toISOString()),
+    })),
+    catalog: catalogRows.map((r) => ({
+      id: String(r.id),
+      division: String(r.division),
+      code: String(r.code),
+      title: String(r.title),
+      trackOrCategory: String(r.track_or_category),
+      formatOrScope: String(r.format_or_scope),
+      summary: String(r.summary),
+      featured: boolFlag(r.featured),
+      status: String(r.status),
+    })),
+    siteContent: parseSiteContentRows(contentRows),
+    seoConfig: canRead("seo:read") ? parseSeoConfigRow(contentRows) : DEFAULT_SEO_CONFIG,
+    seoInsights,
+    settings: settingsRow
+      ? {
+          contactEmail: String(settingsRow.contact_email),
+          webhookEndpoint: String(settingsRow.webhook_endpoint),
+          enableHoneypot: boolFlag(settingsRow.enable_honeypot),
+          rateLimitSeconds: Number(settingsRow.rate_limit_seconds || 10),
+          maintenanceBanner: boolFlag(settingsRow.maintenance_banner),
+          maintenanceMessage: String(settingsRow.maintenance_message),
+        }
+      : DEFAULT_SETTINGS,
+    auditLog: auditRows.map((r) => ({
+      id: String(r.id),
+      timestamp: String(r.timestamp || new Date().toISOString()),
+      actor: String(r.actor),
+      action: String(r.action),
+      target: String(r.target),
+    })),
+    visitorLogs: visitorRows.map((r) => ({
+      sessionId: String(r.session_id),
+      ipAddress: String(r.ip_address),
+      country: String(r.country ?? ""),
+      city: String(r.city ?? ""),
+      deviceType: String(r.device_type ?? "Desktop"),
+      browser: String(r.browser ?? ""),
+      os: String(r.os ?? ""),
+      userAgent: String(r.user_agent ?? ""),
+      referrer: String(r.referrer ?? ""),
+      landingPage: String(r.landing_page ?? "/"),
+      lastPage: String(r.last_page ?? "/"),
+      pageCount: Number(r.page_count || 0),
+      totalTimeSeconds: Number(r.total_time_seconds || 0),
+      leadId: String(r.lead_id ?? ""),
+      leadType: String(r.lead_type ?? ""),
+      leadName: String(r.lead_name ?? ""),
+      leadEmail: String(r.lead_email ?? ""),
+      leadPhone: String(r.lead_phone ?? ""),
+      leadCompany: String(r.lead_company ?? ""),
+      consentGiven: boolFlag(r.consent_given),
+      firstSeenAt: String(r.first_seen_at || new Date().toISOString()),
+      lastSeenAt: String(r.last_seen_at || new Date().toISOString()),
+      pageViews: (pageViewsBySession.get(String(r.session_id)) ?? []).reverse(),
+    })),
+    adminUsers,
+    currentUser,
+    weeklyVelocity,
+  };
+}
+
+export async function fetchPublicData() {
+  await ensureDatabaseReady(false);
+  const catalogRows = getCachedRows("catalog_items").filter((r) => String(r.status) === "Active");
+  const contentRows = getCachedRows("site_content");
+  const settingsRow = getCachedRows("admin_settings")[0] || null;
+  const weeklyVelocity = await fetchWeeklyVelocity();
+
+  return {
+    catalog: catalogRows.map((r) => ({
+      id: String(r.id),
+      division: String(r.division),
+      code: String(r.code),
+      title: String(r.title),
+      trackOrCategory: String(r.track_or_category),
+      formatOrScope: String(r.format_or_scope),
+      summary: String(r.summary),
+      featured: boolFlag(r.featured),
+      status: String(r.status),
+    })),
+    siteContent: parseSiteContentRows(contentRows),
+    seoConfig: parseSeoConfigRow(contentRows),
+    weeklyVelocity,
+    publicSettings: settingsRow
+      ? {
+          contactEmail: String(settingsRow.contact_email),
+          enableHoneypot: boolFlag(settingsRow.enable_honeypot),
+          rateLimitSeconds: Number(settingsRow.rate_limit_seconds || 10),
+          maintenanceBanner: boolFlag(settingsRow.maintenance_banner),
+          maintenanceMessage: String(settingsRow.maintenance_message),
+        }
+      : {
+          contactEmail: DEFAULT_SETTINGS.contactEmail,
+          enableHoneypot: DEFAULT_SETTINGS.enableHoneypot,
+          rateLimitSeconds: DEFAULT_SETTINGS.rateLimitSeconds,
+          maintenanceBanner: DEFAULT_SETTINGS.maintenanceBanner,
+          maintenanceMessage: DEFAULT_SETTINGS.maintenanceMessage,
+        },
+  };
+}
+
+export { exportFullDatabaseSnapshot };
