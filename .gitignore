@@ -4,8 +4,9 @@ node_modules/
 # Environment variables & secrets (NEVER commit)
 .env
 .env.*
-!.env.example
-!env.example
+*.env
+env.example
+*.env.example
 
 # Google Service Account / OAuth credentials (NEVER commit)
 service-account*.json
