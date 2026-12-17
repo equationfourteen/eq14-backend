@@ -85,6 +85,15 @@ const DB_OFFLINE_CODES = new Set([
   "EAI_AGAIN",
 ]);
 
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "eq14-backend",
+    status: "running",
+    health: "/api/health",
+  });
+});
+
 app.get("/api/health", async (_req, res) => {
   try {
     const dbMeta = await ensureDatabaseReady();
