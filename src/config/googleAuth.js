@@ -34,15 +34,22 @@ function resolveCredentialsPath() {
 export function loadServiceAccountCredentials() {
   if (cachedCreds) return cachedCreds;
 
-  const inlineJson = (process.env.GOOGLE_SERVICE_ACCOUNT_JSON || "").trim();
+  let inlineJson = (process.env.GOOGLE_SERVICE_ACCOUNT_JSON || "").trim();
   if (inlineJson) {
+    if (
+      (inlineJson.startsWith('"') && inlineJson.endsWith('"')) ||
+      (inlineJson.startsWith("'") && inlineJson.endsWith("'"))
+    ) {
+      inlineJson = inlineJson.slice(1, -1).trim();
+    }
     const decoded = inlineJson.startsWith("{")
       ? inlineJson
-      : Buffer.from(inlineJson, "base64").toString("utf8");
+      : Buffer.from(inlineJson, "base64").toString("utf8").trim();
     const parsed = JSON.parse(decoded);
     if (!parsed.client_email || !parsed.private_key) {
       throw new Error("Invalid GOOGLE_SERVICE_ACCOUNT_JSON payload.");
     }
+    parsed.private_key = String(parsed.private_key).replace(/\\n/g, "\n");
     cachedCreds = parsed;
     return cachedCreds;
   }

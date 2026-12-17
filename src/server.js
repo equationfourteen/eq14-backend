@@ -27,16 +27,28 @@ app.use(
 );
 
 const allowedOrigins = (
-  process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:3001"
+  process.env.ALLOWED_ORIGINS ||
+  "http://localhost:3000,http://localhost:3001,https://equation14.com,https://www.equation14.com"
 )
   .split(",")
-  .map((o) => o.trim())
+  .map((o) => o.trim().replace(/\/+$/, ""))
   .filter(Boolean);
+
+const allowVercelPreviews = process.env.ALLOW_VERCEL_PREVIEWS === "true";
+
+function isOriginAllowed(origin) {
+  const normalized = origin.replace(/\/+$/, "");
+  if (allowedOrigins.includes(normalized)) return true;
+  if (allowVercelPreviews && /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalized)) {
+    return true;
+  }
+  return false;
+}
 
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || isOriginAllowed(origin)) {
         callback(null, true);
         return;
       }
