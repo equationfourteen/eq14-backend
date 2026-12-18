@@ -76,7 +76,10 @@ app.use(
 
 const standardJsonParser = express.json({ limit: "64kb" });
 app.use((req, res, next) => {
-  if (req.path === "/api/admin/storage/upload") {
+  if (
+    req.path === "/api/admin/storage/upload" ||
+    req.path === "/api/admin/profile/avatar"
+  ) {
     return next();
   }
   return standardJsonParser(req, res, next);

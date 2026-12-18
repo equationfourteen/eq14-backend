@@ -284,6 +284,92 @@ const patchUserSchema = z.object({
   passcode: z.string().min(8).max(200).optional(),
 });
 
+const AVATAR_MIME_EXTENSIONS = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/avif": "avif",
+};
+
+const avatarUploadSchema = z.object({
+  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/avif"]),
+  dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
+});
+
+function driveFileIdFromAvatarUrl(avatarUrl) {
+  const match = String(avatarUrl || "").match(/\/api\/public\/media\/([A-Za-z0-9_-]{10,120})/);
+  return match ? match[1] : "";
+}
+
+router.post("/profile/avatar", express.json({ limit: "24mb" }), async (req, res, next) => {
+  try {
+    const body = avatarUploadSchema.parse(req.body);
+    const rawBase64 = body.dataBase64.includes(",")
+      ? body.dataBase64.split(",").pop() || ""
+      : body.dataBase64;
+    const buffer = Buffer.from(rawBase64, "base64");
+    if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+      return res.status(400).json({ ok: false, error: "Photo must be between 1 byte and 12 MB." });
+    }
+
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const userId = String(req.adminUser?.id || "USR-ROOT");
+    const previous = await findAdminUserById(pool, userId);
+    const extension = AVATAR_MIME_EXTENSIONS[body.mimeType] || "jpg";
+    const fileName = `avatar-${userId}-${Date.now()}.${extension}`;
+
+    const uploaded = await uploadFileToDrive({
+      fileName,
+      mimeType: body.mimeType,
+      content: buffer,
+      subfolder: "AVATARS",
+    });
+    if (!uploaded.ok) {
+      return res.status(uploaded.quotaExceeded ? 403 : 500).json({
+        ok: false,
+        error: uploaded.error,
+      });
+    }
+
+    const avatarUrl = uploaded.file.proxyUrl;
+    await updateAdminUserRow(userId, { avatar_url: avatarUrl });
+    await appendAuditEntry(pool, actor, "Updated profile photo", actor);
+
+    const oldFileId = driveFileIdFromAvatarUrl(previous?.avatarUrl);
+    if (oldFileId && oldFileId !== driveFileIdFromAvatarUrl(avatarUrl)) {
+      await deleteDriveFile(oldFileId);
+    }
+
+    return res.status(201).json({
+      ok: true,
+      avatarUrl,
+      file: uploaded.file,
+      compression: uploaded.compression,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/profile/avatar", async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const userId = String(req.adminUser?.id || "USR-ROOT");
+    const previous = await findAdminUserById(pool, userId);
+    const oldFileId = driveFileIdFromAvatarUrl(previous?.avatarUrl);
+
+    await updateAdminUserRow(userId, { avatar_url: "" });
+    if (oldFileId) await deleteDriveFile(oldFileId);
+    await appendAuditEntry(pool, actor, "Removed profile photo", actor);
+
+    return res.json({ ok: true, avatarUrl: "" });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/users", requirePermission("iam:manage"), async (_req, res, next) => {
   try {
     const pool = await ensureDatabaseReady();
@@ -537,7 +623,11 @@ router.post(
       }
 
       await appendAuditEntry(pool, actor, "Uploaded file to Google Drive", uploaded.file.name);
-      return res.status(201).json({ ok: true, file: uploaded.file });
+      return res.status(201).json({
+        ok: true,
+        file: uploaded.file,
+        compression: uploaded.compression,
+      });
     } catch (error) {
       return next(error);
     }

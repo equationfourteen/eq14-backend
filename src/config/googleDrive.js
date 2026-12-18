@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import {
   getAppsScriptBridgeConfig,
   getDriveUploadMode,
@@ -9,6 +10,81 @@ import {
 
 function sanitizeDriveQueryValue(val) {
   return String(val || "").replace(/['\\]/g, "");
+}
+
+// Images are compressed before they reach Drive (including the Apps Script
+// bridge payload), so storage quota and upload time stay low. GIFs are skipped
+// because re-encoding would break animation.
+const COMPRESSIBLE_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/avif",
+]);
+const MAX_IMAGE_EDGE = 1600;
+
+async function compressImageForDrive({ buffer, mimeType, fileName }) {
+  const normalizedMime = String(mimeType || "").trim().toLowerCase();
+  const original = {
+    buffer,
+    mimeType: normalizedMime,
+    fileName,
+    originalSize: buffer.length,
+    compressedSize: buffer.length,
+    compressed: false,
+  };
+
+  if (!COMPRESSIBLE_IMAGE_TYPES.has(normalizedMime) || buffer.length < 64 * 1024) {
+    return original;
+  }
+
+  try {
+    let pipeline = sharp(buffer, { failOn: "error" }).rotate();
+    const meta = await pipeline.metadata();
+    if ((meta.width || 0) > MAX_IMAGE_EDGE || (meta.height || 0) > MAX_IMAGE_EDGE) {
+      pipeline = pipeline.resize({
+        width: MAX_IMAGE_EDGE,
+        height: MAX_IMAGE_EDGE,
+        fit: "inside",
+        withoutEnlargement: true,
+      });
+    }
+
+    let output;
+    let nextExtension;
+    if (normalizedMime === "image/webp") {
+      output = pipeline.webp({ quality: 80 });
+      nextExtension = "webp";
+    } else if (normalizedMime === "image/avif") {
+      output = pipeline.avif({ quality: 50 });
+      nextExtension = "avif";
+    } else if (normalizedMime === "image/png") {
+      output = pipeline.png({ compressionLevel: 9, palette: true });
+      nextExtension = "png";
+    } else {
+      output = pipeline.jpeg({ quality: 78, mozjpeg: true });
+      nextExtension = "jpg";
+    }
+
+    const compressedBuffer = await output.toBuffer();
+    if (compressedBuffer.length >= buffer.length) return original;
+
+    const nextFileName = String(fileName || "image")
+      .replace(/\.[A-Za-z0-9]+$/, `.${nextExtension}`);
+    return {
+      buffer: compressedBuffer,
+      mimeType: normalizedMime === "image/jpeg" ? "image/jpeg" : normalizedMime,
+      fileName: nextFileName.endsWith(`.${nextExtension}`)
+        ? nextFileName
+        : `${nextFileName}.${nextExtension}`,
+      originalSize: buffer.length,
+      compressedSize: compressedBuffer.length,
+      compressed: true,
+    };
+  } catch {
+    // Never block an upload just because compression failed; send the original.
+    return original;
+  }
 }
 
 async function listFolderTreeRecursive(rootFolderId) {
@@ -208,21 +284,31 @@ export async function uploadFileToDrive({
   folderId = getGoogleDriveFolderId(),
   subfolder = "",
 }) {
-  const bodyBuffer = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+  const rawBuffer = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+  const optimized = await compressImageForDrive({ buffer: rawBuffer, mimeType, fileName });
+  const bodyBuffer = optimized.buffer;
+  const uploadName = optimized.fileName;
+  const uploadMimeType = optimized.mimeType;
+  const compression = {
+    compressed: optimized.compressed,
+    originalSize: optimized.originalSize,
+    storedSize: optimized.compressedSize,
+  };
 
   if (getAppsScriptBridgeConfig().url) {
-    return uploadViaAppsScript({
-      fileName,
-      mimeType,
+    const result = await uploadViaAppsScript({
+      fileName: uploadName,
+      mimeType: uploadMimeType,
       contentBuffer: bodyBuffer,
       folderId,
       subfolder,
     });
+    return { ...result, compression };
   }
 
   const metadata = {
-    name: fileName,
-    mimeType,
+    name: uploadName,
+    mimeType: uploadMimeType,
     ...(folderId ? { parents: [folderId] } : {}),
   };
 
@@ -230,7 +316,7 @@ export async function uploadFileToDrive({
   const preamble = Buffer.from(
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
       metadata
-    )}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    )}\r\n--${boundary}\r\nContent-Type: ${uploadMimeType}\r\n\r\n`,
     "utf8"
   );
   const epilogue = Buffer.from(`\r\n--${boundary}--`, "utf8");
@@ -255,17 +341,19 @@ export async function uploadFileToDrive({
       ok: false,
       quotaExceeded: reason === "storageQuotaExceeded" || res.status === 403,
       error: msg,
+      compression,
     };
   }
 
   const fileId = String(json.id);
   return {
     ok: true,
+    compression,
     file: {
       id: fileId,
-      name: String(json.name || fileName),
+      name: String(json.name || uploadName),
       folderPath: "",
-      mimeType: String(json.mimeType || mimeType),
+      mimeType: String(json.mimeType || uploadMimeType),
       size: Number(json.size || bodyBuffer.length),
       webViewLink: String(json.webViewLink || `https://drive.google.com/file/d/${fileId}/view`),
       proxyUrl: `/api/public/media/${fileId}`,

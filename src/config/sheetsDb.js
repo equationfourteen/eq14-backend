@@ -152,6 +152,7 @@ export const TABLE_SCHEMAS = {
     "last_login_at",
     "created_by",
     "created_at",
+    "avatar_url",
   ],
   seo_keyword_metrics: [
     "id",
@@ -502,7 +503,9 @@ export async function loadAllTabsFromSheet(force = false) {
       } else {
         const headerRow = rawRows[0].map((c) => String(c || "").trim());
         const headerMatches = cols.every((col, cIdx) => headerRow[cIdx] === col);
-        if (!headerMatches && rawRows.length === 1) {
+        if (!headerMatches) {
+          // Only the header cells are rewritten; existing row data is preserved.
+          // This also appends newly introduced columns to older spreadsheets.
           const lastCol = colIndexToLetter(cols.length - 1);
           headerUpdates.push({
             range: `${sheetTab(tabName)}!A1:${lastCol}1`,

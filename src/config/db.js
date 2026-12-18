@@ -757,6 +757,7 @@ export function parseAdminUserRow(row, includeSecrets = false) {
     lastLoginAt: row.last_login_at ? String(row.last_login_at) : "",
     createdBy: String(row.created_by || ""),
     createdAt: String(row.created_at || new Date().toISOString()),
+    avatarUrl: String(row.avatar_url || ""),
   };
   if (includeSecrets) {
     return { ...base, passwordHash: String(row.password_hash || "") };
