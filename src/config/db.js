@@ -7,7 +7,9 @@ import {
   encodeChunkedPayload,
   exportFullDatabaseSnapshot,
   getCachedRows,
+  getLastGoogleError,
   insertTabRow,
+  isOfflineMode,
   loadAllTabsFromSheet,
   replaceAllTabRows,
   updateTabRowByKey,
@@ -155,10 +157,20 @@ async function seedDefaultsIfNeeded() {
   }
 }
 
+function databaseMeta() {
+  const offline = isOfflineMode();
+  return {
+    provider: offline ? "local-file" : "google-sheets",
+    offline,
+    googleError: offline ? getLastGoogleError() : "",
+    ...getGoogleAuthMetadata(),
+  };
+}
+
 export async function ensureDatabaseReady(forceReload = false) {
   if (initializedOnce && !forceReload) {
     await loadAllTabsFromSheet(false);
-    return { provider: "google-sheets", ...getGoogleAuthMetadata() };
+    return databaseMeta();
   }
 
   if (!initPromise || forceReload) {
@@ -168,7 +180,7 @@ export async function ensureDatabaseReady(forceReload = false) {
         await seedDefaultsIfNeeded();
         initializedOnce = true;
       }
-      return { provider: "google-sheets", ...getGoogleAuthMetadata() };
+      return databaseMeta();
     })().catch((err) => {
       initPromise = null;
       throw err;

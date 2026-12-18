@@ -179,7 +179,12 @@ async function mintServiceAccountToken() {
   const data = await response.json();
   if (!response.ok || !data.access_token) {
     const detail = data?.error_description || data?.error || `HTTP ${response.status}`;
-    throw new Error(`Google OAuth failed: ${detail}`);
+    const hint = /invalid jwt signature|invalid_grant/i.test(String(detail))
+      ? " The service account key is invalid or was revoked. Open Google Cloud Console > IAM & Admin > Service Accounts > " +
+        (creds.client_email || "your service account") +
+        " > Keys, create a new JSON key, and replace GOOGLE_SERVICE_ACCOUNT_PATH (or GOOGLE_SERVICE_ACCOUNT_JSON) in backend/.env."
+      : "";
+    throw new Error(`Google OAuth failed: ${detail}.${hint}`);
   }
 
   const expiresInSec = Number(data.expires_in || 3600);

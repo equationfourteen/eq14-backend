@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { getGoogleSpreadsheetId, googleFetch } from "./googleAuth.js";
 
 export const TABLE_SCHEMAS = {
@@ -174,6 +176,81 @@ let lastLoadedAt = 0;
 let reloadPromise = null;
 const tabWriteChains = new Map();
 const debouncedTimers = new Map();
+
+// Local file store used as a fallback when Google credentials are unavailable
+// or revoked. Keeps form submissions visible in admin even while Sheets/Drive
+// are offline. Data is mirrored to disk on every successful Google write too.
+const LOCAL_DB_PATH = path.resolve(process.cwd(), "db", "local-store.json");
+let offlineMode = false;
+let persistTimer = null;
+let lastGoogleError = "";
+
+export function isOfflineMode() {
+  return offlineMode;
+}
+
+export function getLastGoogleError() {
+  return lastGoogleError;
+}
+
+function emptyTableCache() {
+  const nextCache = new Map();
+  for (const tabName of Object.keys(TABLE_SCHEMAS)) nextCache.set(tabName, []);
+  return nextCache;
+}
+
+function readLocalCache() {
+  try {
+    if (!fs.existsSync(LOCAL_DB_PATH)) return emptyTableCache();
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_DB_PATH, "utf8"));
+    const tables = parsed && typeof parsed.tables === "object" ? parsed.tables : {};
+    const nextCache = emptyTableCache();
+    for (const tabName of Object.keys(TABLE_SCHEMAS)) {
+      const rows = Array.isArray(tables[tabName]) ? tables[tabName] : [];
+      nextCache.set(
+        tabName,
+        rows.map((row) => arrayToRowObject(tabName, rowObjectToArray(tabName, row)))
+      );
+    }
+    return nextCache;
+  } catch (error) {
+    console.warn("[sheetsDb] Could not read local store:", error?.message || error);
+    return emptyTableCache();
+  }
+}
+
+function writeLocalCache() {
+  if (!tableCache) return;
+  const tables = {};
+  for (const tabName of Object.keys(TABLE_SCHEMAS)) {
+    tables[tabName] = tableCache.get(tabName) || [];
+  }
+  try {
+    fs.mkdirSync(path.dirname(LOCAL_DB_PATH), { recursive: true });
+    fs.writeFileSync(LOCAL_DB_PATH, JSON.stringify({ savedAt: new Date().toISOString(), tables }, null, 2));
+  } catch (error) {
+    console.warn("[sheetsDb] Could not persist local store:", error?.message || error);
+  }
+}
+
+function persistLocalCache() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    writeLocalCache();
+  }, 300);
+}
+
+function flushLocalCache() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  writeLocalCache();
+}
+
+process.once("SIGINT", flushLocalCache);
+process.once("SIGTERM", flushLocalCache);
 
 function colIndexToLetter(index) {
   let n = index + 1;
@@ -441,12 +518,26 @@ export async function loadAllTabsFromSheet(force = false) {
 
     tableCache = nextCache;
     lastLoadedAt = Date.now();
+    offlineMode = false;
+    lastGoogleError = "";
+    writeLocalCache();
     return nextCache;
   };
 
-  reloadPromise = doLoad().finally(() => {
-    reloadPromise = null;
-  });
+  reloadPromise = doLoad()
+    .catch((error) => {
+      lastGoogleError = error instanceof Error ? error.message : String(error);
+      if (!tableCache) tableCache = readLocalCache();
+      if (!offlineMode) {
+        console.warn(`[sheetsDb] Google Sheets unavailable, using local file store: ${lastGoogleError}`);
+      }
+      offlineMode = true;
+      lastLoadedAt = Date.now();
+      return tableCache;
+    })
+    .finally(() => {
+      reloadPromise = null;
+    });
   return reloadPromise;
 }
 
@@ -461,9 +552,10 @@ export async function insertTabRow(tabName, rowObj, { deferSheetSync = false } =
   rows.push(normalized);
   tableCache.set(tabName, rows);
   lastLoadedAt = Date.now();
+  persistLocalCache();
 
-  if (deferSheetSync) {
-    scheduleDebouncedRewrite(tabName);
+  if (deferSheetSync || offlineMode) {
+    if (!offlineMode) scheduleDebouncedRewrite(tabName);
     return normalized;
   }
 
@@ -482,8 +574,9 @@ export async function upsertTabRow(tabName, keyCol, rowObj, { deferSheetSync = f
     rows[existingIdx] = { ...rows[existingIdx], ...normalized };
     tableCache.set(tabName, rows);
     lastLoadedAt = Date.now();
-    if (deferSheetSync) {
-      scheduleDebouncedRewrite(tabName);
+    persistLocalCache();
+    if (deferSheetSync || offlineMode) {
+      if (!offlineMode) scheduleDebouncedRewrite(tabName);
     } else {
       await enqueueTabWrite(tabName, () =>
         updateSingleRowInSheet(tabName, existingIdx + 2, rows[existingIdx])
@@ -495,8 +588,9 @@ export async function upsertTabRow(tabName, keyCol, rowObj, { deferSheetSync = f
   rows.push(normalized);
   tableCache.set(tabName, rows);
   lastLoadedAt = Date.now();
-  if (deferSheetSync) {
-    scheduleDebouncedRewrite(tabName);
+  persistLocalCache();
+  if (deferSheetSync || offlineMode) {
+    if (!offlineMode) scheduleDebouncedRewrite(tabName);
   } else {
     await enqueueTabWrite(tabName, () => appendSingleRowToSheet(tabName, normalized));
   }
@@ -524,9 +618,10 @@ export async function updateTabRowByKey(
   rows[idx] = merged;
   tableCache.set(tabName, rows);
   lastLoadedAt = Date.now();
+  persistLocalCache();
 
-  if (deferSheetSync) {
-    scheduleDebouncedRewrite(tabName);
+  if (deferSheetSync || offlineMode) {
+    if (!offlineMode) scheduleDebouncedRewrite(tabName);
   } else {
     await enqueueTabWrite(tabName, () => updateSingleRowInSheet(tabName, idx + 2, merged));
   }
@@ -541,7 +636,8 @@ export async function deleteTabRowsWhere(tabName, predicate) {
   const removed = rows.length - kept.length;
   tableCache.set(tabName, kept);
   lastLoadedAt = Date.now();
-  await enqueueTabWrite(tabName, () => rewriteEntireTab(tabName));
+  persistLocalCache();
+  if (!offlineMode) await enqueueTabWrite(tabName, () => rewriteEntireTab(tabName));
   return removed;
 }
 
@@ -550,10 +646,15 @@ export async function replaceAllTabRows(tabName, newRows) {
   const normalized = newRows.map((r) => arrayToRowObject(tabName, rowObjectToArray(tabName, r)));
   tableCache.set(tabName, normalized);
   lastLoadedAt = Date.now();
-  await enqueueTabWrite(tabName, () => rewriteEntireTab(tabName));
+  persistLocalCache();
+  if (!offlineMode) await enqueueTabWrite(tabName, () => rewriteEntireTab(tabName));
 }
 
 function scheduleDebouncedRewrite(tabName) {
+  if (offlineMode) {
+    persistLocalCache();
+    return;
+  }
   if (debouncedTimers.has(tabName)) {
     clearTimeout(debouncedTimers.get(tabName));
   }
@@ -565,7 +666,7 @@ function scheduleDebouncedRewrite(tabName) {
 }
 
 export async function exportFullDatabaseSnapshot() {
-  await loadAllTabsFromSheet(true);
+  if (!offlineMode) await loadAllTabsFromSheet(true);
   const tables = {};
   for (const tabName of Object.keys(TABLE_SCHEMAS)) {
     tables[tabName] = getCachedRows(tabName);

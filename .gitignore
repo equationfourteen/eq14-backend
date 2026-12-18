@@ -16,6 +16,9 @@ oauth-client*.json
 *-key.json
 *.pem
 
+# Local offline data store (runtime data, may contain admin password hashes)
+db/local-store.json
+
 # Logs & runtime artifacts
 logs/
 *.log

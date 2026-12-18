@@ -16,11 +16,15 @@ app.use(
     frameguard: { action: "deny" },
     contentSecurityPolicy: {
       directives: {
-        defaultSrc: ["'none'"],
-        baseUri: ["'none'"],
+        defaultSrc: ["'self'"],
+        styleSrc: ["'self'", 'fonts.googleapis.com', 'max-shares.svg'],
+        fontSrc: ["'self'", 'fonts.googleapis.com', 'data:'],
+        scriptSrc: ["'self'"],
+        connectSrc: ["'self'", 'https://eq14-backend.onrender.com'],
+        imgSrc: ["'self'", 'data:', 'https:'],
         frameAncestors: ["'none'"],
-        frameSrc: ["'none'"],
         objectSrc: ["'none'"],
+        baseUri: ["'self'"],
       },
     },
   })
@@ -56,6 +60,7 @@ app.use(
     },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: true,
   })
 );
 
@@ -99,10 +104,17 @@ app.get("/api/health", async (_req, res) => {
     const dbMeta = await ensureDatabaseReady();
     res.json({
       ok: true,
-      status: "healthy",
-      database: "google-sheets",
+      status: dbMeta.offline ? "degraded" : "healthy",
+      database: dbMeta.provider,
       spreadsheetId: dbMeta.spreadsheetId || "",
       serviceAccount: dbMeta.clientEmail || "",
+      ...(dbMeta.offline
+        ? {
+            warning:
+              "Google Sheets/Drive are unavailable. Using local file store so the app keeps working.",
+            googleError: dbMeta.googleError || "",
+          }
+        : {}),
     });
   } catch (error) {
     const { message } = extractErrorInfo(error);
