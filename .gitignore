@@ -19,6 +19,9 @@ oauth-client*.json
 # Local offline data store (runtime data, may contain admin password hashes)
 db/local-store.json
 
+# Apps Script bridge source (deploy copy; keep local only)
+apps-script/
+
 # Logs & runtime artifacts
 logs/
 *.log
