@@ -30,13 +30,23 @@ app.use(
   })
 );
 
-const allowedOrigins = (
+const configuredOrigins = (
   process.env.ALLOWED_ORIGINS ||
   "http://localhost:3000,http://localhost:3001,https://equation14.com,https://www.equation14.com"
 )
   .split(",")
   .map((o) => o.trim().replace(/\/+$/, ""))
   .filter(Boolean);
+
+// The deployed admin app lives on its own subdomain. Keep it allowed even when
+// a host's ALLOWED_ORIGINS env var is stale or only lists the marketing domain.
+const allowedOrigins = [
+  ...new Set([
+    ...configuredOrigins,
+    "https://admin.equation14.com",
+    "https://www.admin.equation14.com",
+  ]),
+];
 
 const allowVercelPreviews = process.env.ALLOW_VERCEL_PREVIEWS === "true";
 
