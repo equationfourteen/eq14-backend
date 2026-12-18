@@ -153,6 +153,9 @@ export const TABLE_SCHEMAS = {
     "created_by",
     "created_at",
     "avatar_url",
+    "active_seconds",
+    "last_seen_at",
+    "last_page_path",
   ],
   seo_keyword_metrics: [
     "id",

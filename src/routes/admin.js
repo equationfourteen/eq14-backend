@@ -370,6 +370,34 @@ router.delete("/profile/avatar", async (req, res, next) => {
   }
 });
 
+const activityPingSchema = z.object({
+  seconds: z.number().int().min(1).max(120),
+  pagePath: z.string().trim().max(180).optional().default(""),
+});
+
+router.post("/activity/ping", async (req, res, next) => {
+  try {
+    const body = activityPingSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const userId = String(req.adminUser?.id || "USR-ROOT");
+    const current = await findAdminUserById(pool, userId);
+    const activeSeconds = Math.min(
+      100000000,
+      Number(current?.activeSeconds || 0) + body.seconds
+    );
+
+    await updateAdminUserRow(userId, {
+      active_seconds: String(activeSeconds),
+      last_seen_at: new Date().toISOString(),
+      last_page_path: body.pagePath,
+    });
+
+    return res.json({ ok: true, activeSeconds });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/users", requirePermission("iam:manage"), async (_req, res, next) => {
   try {
     const pool = await ensureDatabaseReady();
