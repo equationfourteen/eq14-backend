@@ -167,6 +167,16 @@ export const TABLE_SCHEMAS = {
   ],
 };
 
+// Internal table keys stay stable for API compatibility; only the Google Sheet
+// tab name is user-facing and can be renamed independently.
+const SHEET_TAB_NAMES = {
+  general_inquiries: "Contact Message",
+};
+
+function sheetTab(tabName) {
+  return SHEET_TAB_NAMES[tabName] || tabName;
+}
+
 const CACHE_TTL_MS = 15_000;
 const CHUNK_CHAR_LIMIT = 45_000;
 const MAX_CELL_SAFE = 49_000;
@@ -328,64 +338,67 @@ async function rewriteEntireTab(tabName) {
   const rows = tableCache?.get(tabName) || [];
   const cols = TABLE_SCHEMAS[tabName];
   const spreadsheetId = getGoogleSpreadsheetId();
+  const sheetName = sheetTab(tabName);
   const lastCol = colIndexToLetter(cols.length - 1);
   const values = [cols, ...rows.map((r) => rowObjectToArray(tabName, r))];
 
   const clearRes = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${tabName}!A:${lastCol}`
+      `${sheetName}!A:${lastCol}`
     )}:clear`,
     { method: "POST" }
   );
   if (!clearRes.ok) {
     const errText = await clearRes.text().catch(() => "");
-    throw new Error(`Failed clearing Google Sheet tab ${tabName}: ${clearRes.status} ${errText}`);
+    throw new Error(`Failed clearing Google Sheet tab ${sheetName}: ${clearRes.status} ${errText}`);
   }
 
   const updateRes = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${tabName}!A1:${lastCol}${values.length}`
+      `${sheetName}!A1:${lastCol}${values.length}`
     )}?valueInputOption=RAW`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ range: `${tabName}!A1:${lastCol}${values.length}`, values }),
+      body: JSON.stringify({ range: `${sheetName}!A1:${lastCol}${values.length}`, values }),
     }
   );
   if (!updateRes.ok) {
     const errText = await updateRes.text().catch(() => "");
-    throw new Error(`Failed writing Google Sheet tab ${tabName}: ${updateRes.status} ${errText}`);
+    throw new Error(`Failed writing Google Sheet tab ${sheetName}: ${updateRes.status} ${errText}`);
   }
 }
 
 async function appendSingleRowToSheet(tabName, rowObj) {
   const cols = TABLE_SCHEMAS[tabName];
   const spreadsheetId = getGoogleSpreadsheetId();
+  const sheetName = sheetTab(tabName);
   const lastCol = colIndexToLetter(cols.length - 1);
   const res = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${tabName}!A:${lastCol}`
+      `${sheetName}!A:${lastCol}`
     )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        range: `${tabName}!A:${lastCol}`,
+        range: `${sheetName}!A:${lastCol}`,
         values: [rowObjectToArray(tabName, rowObj)],
       }),
     }
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`Failed appending row to ${tabName}: ${res.status} ${errText}`);
+    throw new Error(`Failed appending row to ${sheetName}: ${res.status} ${errText}`);
   }
 }
 
 async function updateSingleRowInSheet(tabName, oneBasedSheetRow, rowObj) {
   const cols = TABLE_SCHEMAS[tabName];
   const spreadsheetId = getGoogleSpreadsheetId();
+  const sheetName = sheetTab(tabName);
   const lastCol = colIndexToLetter(cols.length - 1);
-  const range = `${tabName}!A${oneBasedSheetRow}:${lastCol}${oneBasedSheetRow}`;
+  const range = `${sheetName}!A${oneBasedSheetRow}:${lastCol}${oneBasedSheetRow}`;
   const res = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
       range
@@ -401,7 +414,7 @@ async function updateSingleRowInSheet(tabName, oneBasedSheetRow, rowObj) {
   );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`Failed updating row ${oneBasedSheetRow} in ${tabName}: ${res.status} ${errText}`);
+    throw new Error(`Failed updating row ${oneBasedSheetRow} in ${sheetName}: ${res.status} ${errText}`);
   }
 }
 
@@ -427,7 +440,9 @@ export async function loadAllTabsFromSheet(force = false) {
       (metaJson.sheets || []).map((s) => String(s?.properties?.title || ""))
     );
 
-    const missingTabs = Object.keys(TABLE_SCHEMAS).filter((tab) => !existingTabs.has(tab));
+    const missingTabs = Object.keys(TABLE_SCHEMAS).filter(
+      (tab) => !existingTabs.has(sheetTab(tab))
+    );
     if (missingTabs.length > 0) {
       const batchRes = await googleFetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
@@ -435,10 +450,10 @@ export async function loadAllTabsFromSheet(force = false) {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            requests: missingTabs.map((title) => ({
+            requests: missingTabs.map((tab) => ({
               addSheet: {
                 properties: {
-                  title,
+                  title: sheetTab(tab),
                   gridProperties: { frozenRowCount: 1 },
                 },
               },
@@ -457,7 +472,7 @@ export async function loadAllTabsFromSheet(force = false) {
     );
     for (const [tabName, cols] of Object.entries(TABLE_SCHEMAS)) {
       const lastCol = colIndexToLetter(cols.length - 1);
-      batchGetUrl.searchParams.append("ranges", `${tabName}!A:${lastCol}`);
+      batchGetUrl.searchParams.append("ranges", `${sheetTab(tabName)}!A:${lastCol}`);
     }
 
     const dataRes = await googleFetch(batchGetUrl.toString());
@@ -480,7 +495,7 @@ export async function loadAllTabsFromSheet(force = false) {
       if (rawRows.length === 0) {
         const lastCol = colIndexToLetter(cols.length - 1);
         headerUpdates.push({
-          range: `${tabName}!A1:${lastCol}1`,
+          range: `${sheetTab(tabName)}!A1:${lastCol}1`,
           values: [cols],
         });
         nextCache.set(tabName, []);
@@ -490,7 +505,7 @@ export async function loadAllTabsFromSheet(force = false) {
         if (!headerMatches && rawRows.length === 1) {
           const lastCol = colIndexToLetter(cols.length - 1);
           headerUpdates.push({
-            range: `${tabName}!A1:${lastCol}1`,
+            range: `${sheetTab(tabName)}!A1:${lastCol}1`,
             values: [cols],
           });
         }
