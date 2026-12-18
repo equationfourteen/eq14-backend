@@ -849,7 +849,14 @@ export async function fetchAllAdminData(_store, currentUser = null) {
     : [];
 
   const adminUsers = canRead("iam:manage") ? await listAdminUsers() : [];
-  const weeklyVelocity = canRead("overview:view") ? await fetchWeeklyVelocity() : [];
+  const weeklyVelocity = canRead("overview:view")
+    ? (await fetchWeeklyVelocity()).map((point) => ({
+        ...point,
+        training: canRead("inquiries:read") ? point.training : 0,
+        events: canRead("events:read") ? point.events : 0,
+        faculty: canRead("faculty:read") ? point.faculty : 0,
+      }))
+    : [];
   const seoInsights = canRead("seo:read") ? await fetchSeoInsights() : null;
 
   const pageViewsBySession = new Map();
@@ -952,7 +959,7 @@ export async function fetchAllAdminData(_store, currentUser = null) {
     siteContent: parseSiteContentRows(contentRows),
     seoConfig: canRead("seo:read") ? parseSeoConfigRow(contentRows) : DEFAULT_SEO_CONFIG,
     seoInsights,
-    settings: settingsRow
+    settings: canRead("settings:read") && settingsRow
       ? {
           contactEmail: String(settingsRow.contact_email),
           webhookEndpoint: String(settingsRow.webhook_endpoint),

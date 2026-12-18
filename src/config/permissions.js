@@ -20,6 +20,8 @@ export const ALL_PERMISSIONS = [
   "seo:write",
   "settings:read",
   "settings:write",
+  "analytics:read",
+  "analytics:write",
   "iam:manage",
 ];
 
