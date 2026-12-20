@@ -332,6 +332,84 @@ export async function deleteCatalogItemRow(id) {
   await deleteTabRowsWhere("catalog_items", (r) => String(r.id) === String(id));
 }
 
+function mapDocsRow(r) {
+  return {
+    id: String(r.id),
+    category: String(r.category || "Article"),
+    slug: String(r.slug || ""),
+    title: String(r.title || ""),
+    summary: String(r.summary || ""),
+    content: String(r.content || ""),
+    author: String(r.author || "EQ14 Editorial Desk"),
+    tag: String(r.tag || ""),
+    coverImageUrl: String(r.cover_image_url || ""),
+    publishedDate: String(r.published_date || ""),
+    featured: boolFlag(r.featured),
+    showInUpdates:
+      r.show_in_updates === "" || r.show_in_updates === undefined
+        ? true
+        : boolFlag(r.show_in_updates),
+    status: String(r.status || "Draft"),
+    createdAt: String(r.created_at || new Date().toISOString()),
+    updatedAt: String(r.updated_at || r.created_at || new Date().toISOString()),
+  };
+}
+
+function sortDocsRows(rows) {
+  return [...rows].sort((a, b) => {
+    const dateDiff = String(b.published_date || "").localeCompare(String(a.published_date || ""));
+    if (dateDiff !== 0) return dateDiff;
+    return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+  });
+}
+
+export async function findDocsItemById(id) {
+  const row = getCachedRows("docs_items").find((r) => String(r.id) === String(id));
+  return row ? mapDocsRow(row) : null;
+}
+
+export async function createDocsItemRow(item) {
+  const now = new Date().toISOString();
+  await insertTabRow("docs_items", {
+    id: item.id,
+    category: item.category,
+    slug: item.slug,
+    title: item.title,
+    summary: item.summary,
+    content: item.content,
+    author: item.author,
+    tag: item.tag,
+    cover_image_url: item.coverImageUrl || "",
+    published_date: item.publishedDate || now.slice(0, 10),
+    featured: item.featured ? "1" : "0",
+    show_in_updates: item.showInUpdates !== false ? "1" : "0",
+    status: item.status,
+    created_at: now,
+    updated_at: now,
+  });
+}
+
+export async function updateDocsItemRow(id, patch) {
+  const dbPatch = { updated_at: new Date().toISOString() };
+  if (patch.category !== undefined) dbPatch.category = patch.category;
+  if (patch.slug !== undefined) dbPatch.slug = patch.slug;
+  if (patch.title !== undefined) dbPatch.title = patch.title;
+  if (patch.summary !== undefined) dbPatch.summary = patch.summary;
+  if (patch.content !== undefined) dbPatch.content = patch.content;
+  if (patch.author !== undefined) dbPatch.author = patch.author;
+  if (patch.tag !== undefined) dbPatch.tag = patch.tag;
+  if (patch.coverImageUrl !== undefined) dbPatch.cover_image_url = patch.coverImageUrl;
+  if (patch.publishedDate !== undefined) dbPatch.published_date = patch.publishedDate;
+  if (patch.featured !== undefined) dbPatch.featured = patch.featured ? "1" : "0";
+  if (patch.showInUpdates !== undefined) dbPatch.show_in_updates = patch.showInUpdates ? "1" : "0";
+  if (patch.status !== undefined) dbPatch.status = patch.status;
+  await updateTabRowByKey("docs_items", "id", id, dbPatch);
+}
+
+export async function deleteDocsItemRow(id) {
+  await deleteTabRowsWhere("docs_items", (r) => String(r.id) === String(id));
+}
+
 export async function saveSiteContentSections(sectionsObj) {
   const now = new Date().toISOString();
   for (const [key, payload] of Object.entries(sectionsObj)) {
@@ -518,7 +596,9 @@ function parseSiteContentRows(rows) {
       const key = String(row.section_key);
       if (key !== "hero" && key !== "about" && key !== "contact") continue;
       const parsed = JSON.parse(decodeChunkedPayload(row));
-      if (parsed) result[key] = parsed;
+      if (parsed) {
+        result[key] = key === "about" ? { ...DEFAULT_SITE_CONTENT.about, ...parsed } : parsed;
+      }
     } catch {
       // Keep default fallback
     }
@@ -542,6 +622,35 @@ function parseSeoConfigRow(rows) {
 export async function getSeoConfig() {
   await ensureDatabaseReady();
   return parseSeoConfigRow(getCachedRows("site_content"));
+}
+
+function parseSiteBuilderRow(rows) {
+  for (const row of rows) {
+    if (String(row.section_key) === "site_builder") {
+      try {
+        const parsed = JSON.parse(decodeChunkedPayload(row));
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+  }
+  return {};
+}
+
+export async function getSiteBuilderConfig() {
+  await ensureDatabaseReady();
+  return parseSiteBuilderRow(getCachedRows("site_content"));
+}
+
+export async function saveSiteBuilderConfig(_store, config) {
+  const encoded = encodeChunkedPayload(JSON.stringify(config));
+  await upsertTabRow("site_content", "section_key", {
+    section_key: "site_builder",
+    ...encoded,
+    updated_at: new Date().toISOString(),
+  });
+  return config;
 }
 
 export async function saveSeoConfig(_store, seoConfig) {
@@ -832,6 +941,7 @@ export async function fetchAllAdminData(_store, currentUser = null) {
     ? sortByCreatedDesc(getCachedRows("resource_applications"))
     : [];
   const catalogRows = canRead("catalog:read") ? [...getCachedRows("catalog_items")] : [];
+  const docsRows = canRead("docs:read") ? sortDocsRows(getCachedRows("docs_items")) : [];
   const contentRows =
     canRead("content:read") || canRead("seo:read") ? getCachedRows("site_content") : [];
   const settingsRow = getCachedRows("admin_settings")[0] || null;
@@ -956,7 +1066,9 @@ export async function fetchAllAdminData(_store, currentUser = null) {
       featured: boolFlag(r.featured),
       status: String(r.status),
     })),
+    docs: docsRows.map(mapDocsRow),
     siteContent: parseSiteContentRows(contentRows),
+    siteBuilder: canRead("content:read") ? parseSiteBuilderRow(contentRows) : {},
     seoConfig: canRead("seo:read") ? parseSeoConfigRow(contentRows) : DEFAULT_SEO_CONFIG,
     seoInsights,
     settings: canRead("settings:read") && settingsRow
@@ -1010,6 +1122,9 @@ export async function fetchAllAdminData(_store, currentUser = null) {
 export async function fetchPublicData() {
   await ensureDatabaseReady(false);
   const catalogRows = getCachedRows("catalog_items").filter((r) => String(r.status) === "Active");
+  const docsRows = sortDocsRows(
+    getCachedRows("docs_items").filter((r) => String(r.status) === "Published")
+  ).sort((a, b) => Number(boolFlag(b.featured)) - Number(boolFlag(a.featured)));
   const contentRows = getCachedRows("site_content");
   const settingsRow = getCachedRows("admin_settings")[0] || null;
   const weeklyVelocity = await fetchWeeklyVelocity();
@@ -1026,7 +1141,9 @@ export async function fetchPublicData() {
       featured: boolFlag(r.featured),
       status: String(r.status),
     })),
+    docs: docsRows.map(mapDocsRow),
     siteContent: parseSiteContentRows(contentRows),
+    siteBuilder: parseSiteBuilderRow(contentRows),
     seoConfig: parseSeoConfigRow(contentRows),
     weeklyVelocity,
     publicSettings: settingsRow

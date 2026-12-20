@@ -22,12 +22,11 @@ export const DEFAULT_SITE_CONTENT = {
       "We are a corporate learning and development company focused on transforming professional capabilities and strengthening organisational performance.",
       "We work with organisations to bridge skill gaps, develop talent and build effective leadership through customised, industry-driven training solutions. By combining practical learning with evolving business needs, we help create competent workforces and high-performing organisations",
     ],
-    visionTitle: "Where learning, strategy, and execution operate as one",
-    visionBody:
-      "To stand as a trusted partner for organizations seeking measurable workforce growth, structured strategic clarity, and disciplined execution of bold business ideas.",
-    missionTitle: "Empower Evolve Execute",
-    missionBody:
-      "To equip leaders, professionals, and organizations with practical capability programs and structured strategy canvases that turn concepts into sustained operational impact.",
+    updatesEnabled: true,
+    updatesHeading: "Latest Updates & Docs",
+    updatesCategoryFilter: "All",
+    updatesMaxItems: 8,
+    updatesSpeedSeconds: 22,
   },
   contact: {
     email: "connect@equation14.com",

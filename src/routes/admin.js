@@ -5,8 +5,10 @@ import {
   clearAllVisitorTelemetry,
   createAdminUserRow,
   createCatalogItemRow,
+  createDocsItemRow,
   deleteAdminUserRow,
   deleteCatalogItemRow,
+  deleteDocsItemRow,
   deleteSubmissionRow,
   deleteVisitorSessionById,
   ensureDatabaseReady,
@@ -15,13 +17,17 @@ import {
   fetchSeoInsights,
   findAdminUserByEmail,
   findAdminUserById,
+  findDocsItemById,
   getSeoConfig,
+  getSiteBuilderConfig,
   listAdminUsers,
   saveAdminSettings,
   saveSeoConfig,
+  saveSiteBuilderConfig,
   saveSiteContentSections,
   updateAdminUserRow,
   updateCatalogItemRow,
+  updateDocsItemRow,
   updateSubmissionRow,
   upsertKeywordMetrics,
 } from "../config/db.js";
@@ -174,6 +180,170 @@ router.delete("/catalog/:id", requirePermission("catalog:write"), async (req, re
   }
 });
 
+function toSlug(raw, fallback = "doc") {
+  const base = String(raw || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 90);
+  return base || fallback;
+}
+
+function isSafeMediaOrHttpUrl(value) {
+  if (!value) return true;
+  if (/^\/api\/public\/media\/[A-Za-z0-9_-]{10,120}$/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+const createDocsSchema = z.object({
+  category: z.enum(["Article", "Blog", "News", "Achievement"]).default("Article"),
+  slug: z.string().trim().max(120).optional().default(""),
+  title: z.string().trim().min(2).max(200),
+  summary: z.string().trim().min(4).max(1200),
+  content: z.string().trim().min(10).max(40000),
+  author: z.string().trim().max(120).optional().default("EQ14 Editorial Desk"),
+  tag: z.string().trim().max(80).optional().default(""),
+  coverImageUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .default("")
+    .refine(isSafeMediaOrHttpUrl, "Cover image must be a valid URL or Drive media path."),
+  publishedDate: z.string().trim().max(32).optional().default(""),
+  featured: z.boolean().default(false),
+  showInUpdates: z.boolean().default(true),
+  status: z.enum(["Published", "Draft", "Archived"]).default("Draft"),
+});
+
+const patchDocsSchema = createDocsSchema.partial();
+
+const docsMediaSchema = z.object({
+  fileName: z.string().trim().min(1).max(200).optional().default("docs-cover.jpg"),
+  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]),
+  dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
+});
+
+router.post(
+  "/docs/media",
+  requirePermission("docs:write"),
+  express.json({ limit: "24mb" }),
+  async (req, res, next) => {
+    try {
+      const body = docsMediaSchema.parse(req.body);
+      const rawBase64 = body.dataBase64.includes(",")
+        ? body.dataBase64.split(",").pop() || ""
+        : body.dataBase64;
+      const buffer = Buffer.from(rawBase64, "base64");
+      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+        return res.status(400).json({ ok: false, error: "Image must be between 1 byte and 12 MB." });
+      }
+
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+      const safeName = `docs-${Date.now()}-${body.fileName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const uploaded = await uploadFileToDrive({
+        fileName: safeName,
+        mimeType: body.mimeType,
+        content: buffer,
+        subfolder: "DOCS",
+      });
+      if (!uploaded.ok) {
+        return res.status(uploaded.quotaExceeded ? 403 : 500).json({
+          ok: false,
+          quotaExceeded: Boolean(uploaded.quotaExceeded),
+          error: uploaded.error,
+        });
+      }
+
+      await appendAuditEntry(pool, actor, "Uploaded Docs cover image", uploaded.file.name);
+      return res.status(201).json({
+        ok: true,
+        mediaUrl: uploaded.file.proxyUrl,
+        file: uploaded.file,
+        compression: uploaded.compression,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.post("/docs", requirePermission("docs:write"), async (req, res, next) => {
+  try {
+    const body = createDocsSchema.parse(req.body);
+    const id = `doc-${Date.now().toString().slice(-5)}`;
+    const slug = toSlug(body.slug || body.title, id);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    await createDocsItemRow({
+      ...body,
+      id,
+      slug,
+      author: body.author || "EQ14 Editorial Desk",
+      publishedDate: body.publishedDate || new Date().toISOString().slice(0, 10),
+    });
+    await appendAuditEntry(pool, actor, `Published ${body.category} doc`, body.title);
+    return res.status(201).json({ ok: true, id, slug });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/docs/:id", requirePermission("docs:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = patchDocsSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const existing = await findDocsItemById(id);
+
+    const patch = { ...body };
+    if (body.slug !== undefined) {
+      patch.slug = toSlug(body.slug || body.title || existing?.title || id, id);
+    }
+
+    await updateDocsItemRow(id, patch);
+
+    if (
+      body.coverImageUrl !== undefined &&
+      existing?.coverImageUrl &&
+      existing.coverImageUrl !== body.coverImageUrl
+    ) {
+      const oldFileId = driveFileIdFromAvatarUrl(existing.coverImageUrl);
+      if (oldFileId) await deleteDriveFile(oldFileId);
+    }
+
+    await appendAuditEntry(pool, actor, `Updated doc ${id}`, body.title ?? existing?.title ?? id);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/docs/:id", requirePermission("docs:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const existing = await findDocsItemById(id);
+    await deleteDocsItemRow(id);
+    const oldFileId = driveFileIdFromAvatarUrl(existing?.coverImageUrl);
+    if (oldFileId) await deleteDriveFile(oldFileId);
+    await appendAuditEntry(pool, actor, `Deleted doc ${id}`, existing?.title ?? id);
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 const contentSchema = z.object({
   hero: z.object({
     headlineLines: z.array(z.string().trim().min(1).max(80)).min(1).max(4),
@@ -185,10 +355,14 @@ const contentSchema = z.object({
     eyebrow: z.string().trim().min(2).max(60),
     title: z.string().trim().min(4).max(160),
     statementParagraphs: z.array(z.string().trim().min(10).max(800)).min(1).max(4),
-    visionTitle: z.string().trim().min(4).max(160),
-    visionBody: z.string().trim().min(10).max(500),
-    missionTitle: z.string().trim().min(4).max(160),
-    missionBody: z.string().trim().min(10).max(500),
+    updatesEnabled: z.boolean().optional().default(true),
+    updatesHeading: z.string().trim().min(2).max(80).optional().default("Latest Updates & Docs"),
+    updatesCategoryFilter: z
+      .enum(["All", "Article", "Blog", "News", "Achievement"])
+      .optional()
+      .default("All"),
+    updatesMaxItems: z.number().int().min(1).max(20).optional().default(8),
+    updatesSpeedSeconds: z.number().int().min(6).max(60).optional().default(22),
   }),
   contact: z.object({
     email: z.string().trim().email().max(254),
@@ -206,6 +380,109 @@ router.put("/content", requirePermission("content:write"), async (req, res, next
     await saveSiteContentSections(body);
     await appendAuditEntry(pool, actor, "Published website content", "Hero / About / Contact");
     return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const siteBuilderMediaSchema = z.object({
+  fileName: z.string().trim().min(1).max(200).optional().default("site-image.jpg"),
+  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]),
+  dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
+});
+
+router.get("/site-builder", requirePermission("content:read"), async (_req, res, next) => {
+  try {
+    return res.json({ ok: true, config: await getSiteBuilderConfig() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.put("/site-builder", requirePermission("content:write"), async (req, res, next) => {
+  try {
+    const config = req.body?.config;
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      return res.status(400).json({ ok: false, error: "A site builder config object is required." });
+    }
+    const serialized = JSON.stringify(config);
+    if (serialized.length > 130000) {
+      return res.status(413).json({
+        ok: false,
+        error: "Content is too large for the Sheet payload. Split long articles into Docs.",
+      });
+    }
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const saved = await saveSiteBuilderConfig(pool, config);
+    await appendAuditEntry(pool, actor, "Published full site content", `${serialized.length} chars`);
+    return res.json({ ok: true, config: saved });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post(
+  "/site-builder/media",
+  requirePermission("content:write"),
+  express.json({ limit: "24mb" }),
+  async (req, res, next) => {
+    try {
+      const body = siteBuilderMediaSchema.parse(req.body);
+      const rawBase64 = body.dataBase64.includes(",")
+        ? body.dataBase64.split(",").pop() || ""
+        : body.dataBase64;
+      const buffer = Buffer.from(rawBase64, "base64");
+      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+        return res.status(400).json({ ok: false, error: "Image must be between 1 byte and 12 MB." });
+      }
+      const pool = await ensureDatabaseReady();
+      const safeName = `site-${Date.now()}-${body.fileName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const uploaded = await uploadFileToDrive({
+        fileName: safeName,
+        mimeType: body.mimeType,
+        content: buffer,
+        subfolder: "SITE_IMAGES",
+      });
+      if (!uploaded?.ok) {
+        return res.status(502).json({
+          ok: false,
+          error: uploaded?.error || "Drive upload failed.",
+          quotaExceeded: Boolean(uploaded?.quotaExceeded),
+        });
+      }
+      await appendAuditEntry(pool, req.adminUser?.email || "Admin Desk", "Uploaded site image", safeName);
+      return res.json({
+        ok: true,
+        mediaUrl: uploaded.file.proxyUrl,
+        file: uploaded.file,
+        compression: uploaded.compression,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.post("/site-builder/rebuild", requirePermission("content:write"), async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const config = await getSiteBuilderConfig();
+    const webhookUrl = config.rebuildWebhookUrl || (await getSeoConfig(pool))?.geo?.rebuildWebhookUrl || "";
+    if (!webhookUrl || !isSafePublicHttpsUrl(webhookUrl)) {
+      return res.status(400).json({
+        ok: false,
+        error: "No valid public HTTPS rebuild webhook configured in SEO / GEO settings.",
+      });
+    }
+    const resp = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger: "eq14-admin-site-builder-sync", timestamp: new Date().toISOString() }),
+      signal: AbortSignal.timeout(10000),
+    });
+    await appendAuditEntry(pool, req.adminUser?.email || "Admin Desk", "Triggered site content rebuild", `HTTP ${resp.status}`);
+    return res.json({ ok: resp.ok, status: resp.status });
   } catch (error) {
     return next(error);
   }

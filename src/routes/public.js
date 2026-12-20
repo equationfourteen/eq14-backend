@@ -144,6 +144,21 @@ router.get("/content", async (_req, res, next) => {
   }
 });
 
+router.get("/docs", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    const pool = await ensureDatabaseReady();
+    const data = await fetchPublicData(pool);
+    const category = String(req.query.category || "").trim();
+    const docs = category
+      ? (data.docs || []).filter((doc) => doc.category.toLowerCase() === category.toLowerCase())
+      : data.docs || [];
+    return res.json({ ok: true, docs });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/seo-export", async (_req, res, next) => {
   try {
     res.set("Cache-Control", "no-store");
