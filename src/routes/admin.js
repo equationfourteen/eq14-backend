@@ -201,12 +201,12 @@ function isSafeMediaOrHttpUrl(value) {
   }
 }
 
-const createDocsSchema = z.object({
-  category: z.enum(["Article", "Blog", "News", "Achievement"]).default("Article"),
+const docsBaseFields = {
+  category: z.enum(["Article", "Blog", "News", "Achievement", "Update"]).default("Article"),
   slug: z.string().trim().max(120).optional().default(""),
   title: z.string().trim().min(2).max(200),
-  summary: z.string().trim().min(4).max(1200),
-  content: z.string().trim().min(10).max(40000),
+  summary: z.string().trim().max(1200).optional().default(""),
+  content: z.string().trim().max(40000).optional().default(""),
   author: z.string().trim().max(120).optional().default("EQ14 Editorial Desk"),
   tag: z.string().trim().max(80).optional().default(""),
   coverImageUrl: z
@@ -220,9 +220,36 @@ const createDocsSchema = z.object({
   featured: z.boolean().default(false),
   showInUpdates: z.boolean().default(true),
   status: z.enum(["Published", "Draft", "Archived"]).default("Draft"),
+};
+
+const createDocsSchema = z.object(docsBaseFields).superRefine((val, ctx) => {
+  if (val.category === "Update") {
+    if (!val.coverImageUrl && val.summary.length < 4 && val.content.length < 10) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["coverImageUrl"],
+        message: "Please upload/provide an image or write an update description.",
+      });
+    }
+    return;
+  }
+  if (val.summary.length < 4) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["summary"],
+      message: "Summary must be at least 4 characters.",
+    });
+  }
+  if (val.content.length < 10) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["content"],
+      message: "Content must be at least 10 characters.",
+    });
+  }
 });
 
-const patchDocsSchema = createDocsSchema.partial();
+const patchDocsSchema = z.object(docsBaseFields).partial();
 
 const docsMediaSchema = z.object({
   fileName: z.string().trim().min(1).max(200).optional().default("docs-cover.jpg"),
@@ -358,7 +385,7 @@ const contentSchema = z.object({
     updatesEnabled: z.boolean().optional().default(true),
     updatesHeading: z.string().trim().min(2).max(80).optional().default("Latest Updates & Docs"),
     updatesCategoryFilter: z
-      .enum(["All", "Article", "Blog", "News", "Achievement"])
+      .enum(["All", "Article", "Blog", "News", "Achievement", "Update"])
       .optional()
       .default("All"),
     updatesMaxItems: z.number().int().min(1).max(20).optional().default(8),
