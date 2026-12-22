@@ -412,10 +412,18 @@ router.put("/content", requirePermission("content:write"), async (req, res, next
   }
 });
 
+const SITE_BUILDER_VIDEO_MIME_TYPES = ["video/mp4", "video/webm", "video/quicktime", "video/ogg"];
 const siteBuilderMediaSchema = z.object({
   fileName: z.string().trim().min(1).max(200).optional().default("site-image.jpg"),
-  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]),
-  dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
+  mimeType: z.enum([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    ...SITE_BUILDER_VIDEO_MIME_TYPES,
+  ]),
+  dataBase64: z.string().trim().min(4).max(48 * 1024 * 1024),
 });
 
 router.get("/site-builder", requirePermission("content:read"), async (_req, res, next) => {
@@ -452,7 +460,7 @@ router.put("/site-builder", requirePermission("content:write"), async (req, res,
 router.post(
   "/site-builder/media",
   requirePermission("content:write"),
-  express.json({ limit: "24mb" }),
+  express.json({ limit: "64mb" }),
   async (req, res, next) => {
     try {
       const body = siteBuilderMediaSchema.parse(req.body);
@@ -460,8 +468,15 @@ router.post(
         ? body.dataBase64.split(",").pop() || ""
         : body.dataBase64;
       const buffer = Buffer.from(rawBase64, "base64");
-      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
-        return res.status(400).json({ ok: false, error: "Image must be between 1 byte and 12 MB." });
+      const isVideo = SITE_BUILDER_VIDEO_MIME_TYPES.includes(body.mimeType);
+      const maxBytes = isVideo ? 36 * 1024 * 1024 : 12 * 1024 * 1024;
+      if (buffer.length === 0 || buffer.length > maxBytes) {
+        return res.status(400).json({
+          ok: false,
+          error: isVideo
+            ? "Video must be between 1 byte and 36 MB."
+            : "Image must be between 1 byte and 12 MB.",
+        });
       }
       const pool = await ensureDatabaseReady();
       const safeName = `site-${Date.now()}-${body.fileName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
@@ -478,7 +493,12 @@ router.post(
           quotaExceeded: Boolean(uploaded?.quotaExceeded),
         });
       }
-      await appendAuditEntry(pool, req.adminUser?.email || "Admin Desk", "Uploaded site image", safeName);
+      await appendAuditEntry(
+        pool,
+        req.adminUser?.email || "Admin Desk",
+        isVideo ? "Uploaded site video" : "Uploaded site image",
+        safeName
+      );
       return res.json({
         ok: true,
         mediaUrl: uploaded.file.proxyUrl,
