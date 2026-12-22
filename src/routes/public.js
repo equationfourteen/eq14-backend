@@ -18,6 +18,57 @@ import { extractClientIp, extractGeo, parseUserAgent } from "../utils/visitorMet
 
 const router = Router();
 
+// Drive file IDs are immutable, so proxied media can be cached in memory.
+const MEDIA_CACHE_MAX_BYTES = 150 * 1024 * 1024;
+const MEDIA_CACHE_MAX_FILE_BYTES = 30 * 1024 * 1024;
+const mediaCache = new Map();
+let mediaCacheBytes = 0;
+
+function readMediaCache(fileId) {
+  const entry = mediaCache.get(String(fileId));
+  if (!entry) return null;
+  mediaCache.delete(String(fileId));
+  mediaCache.set(String(fileId), entry);
+  return entry;
+}
+
+function writeMediaCache(fileId, entry) {
+  if (!entry || entry.buffer.length > MEDIA_CACHE_MAX_FILE_BYTES) return;
+  const key = String(fileId);
+  const existing = mediaCache.get(key);
+  if (existing) {
+    mediaCacheBytes -= existing.buffer.length;
+    mediaCache.delete(key);
+  }
+  mediaCache.set(key, entry);
+  mediaCacheBytes += entry.buffer.length;
+  while (mediaCacheBytes > MEDIA_CACHE_MAX_BYTES) {
+    const oldestKey = mediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = mediaCache.get(oldestKey);
+    mediaCacheBytes -= oldest?.buffer?.length || 0;
+    mediaCache.delete(oldestKey);
+  }
+}
+
+function parseRange(rangeHeader, total) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader || "").trim());
+  if (!match) return null;
+  let start = match[1] === "" ? null : Number(match[1]);
+  let end = match[2] === "" ? null : Number(match[2]);
+  if (start === null && end === null) return null;
+  if (start === null) {
+    start = Math.max(0, total - end);
+    end = total - 1;
+  } else {
+    end = end === null ? total - 1 : Math.min(end, total - 1);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+    return { invalid: true };
+  }
+  return { start, end };
+}
+
 const trackLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 120,
@@ -231,8 +282,52 @@ router.get("/sitemap.xml", async (_req, res, next) => {
 
 router.get("/media/:fileId", async (req, res, next) => {
   try {
+    const fileId = req.params.fileId;
     const rangeHeader = String(req.headers.range || "");
-    const result = await fetchDriveFileStream(req.params.fileId, rangeHeader);
+    let entry = readMediaCache(fileId);
+
+    if (!entry && !rangeHeader) {
+      const result = await fetchDriveFileStream(fileId);
+      if (!result.ok) {
+        return res.status(result.status || 404).json({ ok: false, error: result.error });
+      }
+      entry = {
+        buffer: result.buffer,
+        fileName: result.fileName,
+        mimeType: result.mimeType,
+      };
+      writeMediaCache(fileId, entry);
+    }
+
+    if (entry) {
+      const safeName = String(entry.fileName || "file").replace(/["\r\n]/g, "_");
+      const safeMime =
+        entry.mimeType === "text/html" || entry.mimeType === "image/svg+xml"
+          ? "application/octet-stream"
+          : entry.mimeType || "application/octet-stream";
+      const total = entry.buffer.length;
+      res.set("Cache-Control", "public, max-age=31536000, immutable");
+      res.set("Cross-Origin-Resource-Policy", "cross-origin");
+      res.set("X-Content-Type-Options", "nosniff");
+      res.set("Accept-Ranges", "bytes");
+      res.set("Content-Disposition", `inline; filename="${safeName}"`);
+      res.type(safeMime);
+      if (rangeHeader) {
+        const range = parseRange(rangeHeader, total);
+        if (!range || range.invalid) {
+          res.set("Content-Range", `bytes */${total}`);
+          return res.status(416).end();
+        }
+        const { start, end } = range;
+        res.status(206);
+        res.set("Content-Range", `bytes ${start}-${end}/${total}`);
+        return res.send(entry.buffer.subarray(start, end + 1));
+      }
+      return res.send(entry.buffer);
+    }
+
+    // Not cached yet (ranged request for a large file): proxy the range from Drive.
+    const result = await fetchDriveFileStream(fileId, rangeHeader);
     if (!result.ok) {
       return res.status(result.status || 404).json({ ok: false, error: result.error });
     }
@@ -241,7 +336,7 @@ router.get("/media/:fileId", async (req, res, next) => {
       result.mimeType === "text/html" || result.mimeType === "image/svg+xml"
         ? "application/octet-stream"
         : result.mimeType;
-    res.set("Cache-Control", "public, max-age=86400");
+    res.set("Cache-Control", "public, max-age=31536000, immutable");
     res.set("Cross-Origin-Resource-Policy", "cross-origin");
     res.set("X-Content-Type-Options", "nosniff");
     res.set("Accept-Ranges", "bytes");
