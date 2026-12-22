@@ -41,6 +41,8 @@ async function compressImageForDrive({ buffer, mimeType, fileName }) {
   try {
     let pipeline = sharp(buffer, { failOn: "error" }).rotate();
     const meta = await pipeline.metadata();
+    // Never flatten animated images to a single frame.
+    if ((meta.pages || 1) > 1) return original;
     if ((meta.width || 0) > MAX_IMAGE_EDGE || (meta.height || 0) > MAX_IMAGE_EDGE) {
       pipeline = pipeline.resize({
         width: MAX_IMAGE_EDGE,
@@ -50,35 +52,44 @@ async function compressImageForDrive({ buffer, mimeType, fileName }) {
       });
     }
 
-    let output;
-    let nextExtension;
-    if (normalizedMime === "image/webp") {
-      output = pipeline.webp({ quality: 80 });
-      nextExtension = "webp";
-    } else if (normalizedMime === "image/avif") {
-      output = pipeline.avif({ quality: 50 });
-      nextExtension = "avif";
-    } else if (normalizedMime === "image/png") {
-      output = pipeline.png({ compressionLevel: 9, palette: true });
-      nextExtension = "png";
-    } else {
-      output = pipeline.jpeg({ quality: 78, mozjpeg: true });
-      nextExtension = "jpg";
+    // Encode several candidates and keep the smallest: webp always (keeps
+    // transparency), jpeg for opaque photos, png for graphics that stay small.
+    const candidates = [];
+    candidates.push({
+      mimeType: "image/webp",
+      extension: "webp",
+      buffer: await pipeline.clone().webp({ quality: 80 }).toBuffer(),
+    });
+    if (!meta.hasAlpha) {
+      candidates.push({
+        mimeType: "image/jpeg",
+        extension: "jpg",
+        buffer: await pipeline.clone().jpeg({ quality: 78, mozjpeg: true }).toBuffer(),
+      });
+    }
+    if (normalizedMime === "image/png") {
+      candidates.push({
+        mimeType: "image/png",
+        extension: "png",
+        buffer: await pipeline.clone().png({ compressionLevel: 9, palette: true }).toBuffer(),
+      });
     }
 
-    const compressedBuffer = await output.toBuffer();
-    if (compressedBuffer.length >= buffer.length) return original;
+    const best = candidates
+      .filter((candidate) => candidate.buffer.length < buffer.length)
+      .sort((a, b) => a.buffer.length - b.buffer.length)[0];
+    if (!best) return original;
 
     const nextFileName = String(fileName || "image")
-      .replace(/\.[A-Za-z0-9]+$/, `.${nextExtension}`);
+      .replace(/\.[A-Za-z0-9]+$/, `.${best.extension}`);
     return {
-      buffer: compressedBuffer,
-      mimeType: normalizedMime === "image/jpeg" ? "image/jpeg" : normalizedMime,
-      fileName: nextFileName.endsWith(`.${nextExtension}`)
+      buffer: best.buffer,
+      mimeType: best.mimeType,
+      fileName: nextFileName.endsWith(`.${best.extension}`)
         ? nextFileName
-        : `${nextFileName}.${nextExtension}`,
+        : `${nextFileName}.${best.extension}`,
       originalSize: buffer.length,
-      compressedSize: compressedBuffer.length,
+      compressedSize: best.buffer.length,
       compressed: true,
     };
   } catch {
