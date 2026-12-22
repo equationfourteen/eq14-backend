@@ -389,7 +389,7 @@ export async function deleteDriveFile(fileId) {
   return { ok: res.ok, status: res.status };
 }
 
-export async function fetchDriveFileStream(fileId) {
+export async function fetchDriveFileStream(fileId, rangeHeader = "") {
   const cleanId = String(fileId || "").trim();
   if (!/^[A-Za-z0-9_-]{10,120}$/.test(cleanId)) {
     return { ok: false, status: 400, error: "Invalid Drive file ID." };
@@ -408,9 +408,10 @@ export async function fetchDriveFileStream(fileId) {
   const mediaRes = await googleFetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
       cleanId
-    )}?alt=media&supportsAllDrives=true`
+    )}?alt=media&supportsAllDrives=true`,
+    rangeHeader ? { headers: { Range: rangeHeader } } : undefined
   );
-  if (!mediaRes.ok) {
+  if (!mediaRes.ok && mediaRes.status !== 206) {
     return { ok: false, status: mediaRes.status, error: "Failed downloading Drive file." };
   }
 
@@ -420,5 +421,8 @@ export async function fetchDriveFileStream(fileId) {
     buffer: Buffer.from(arrayBuf),
     fileName: String(meta.name || cleanId),
     mimeType: String(meta.mimeType || "application/octet-stream"),
+    status: mediaRes.status,
+    contentRange: mediaRes.headers.get("content-range") || "",
+    totalSize: Number(meta.size || 0),
   };
 }

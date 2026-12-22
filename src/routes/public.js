@@ -231,7 +231,8 @@ router.get("/sitemap.xml", async (_req, res, next) => {
 
 router.get("/media/:fileId", async (req, res, next) => {
   try {
-    const result = await fetchDriveFileStream(req.params.fileId);
+    const rangeHeader = String(req.headers.range || "");
+    const result = await fetchDriveFileStream(req.params.fileId, rangeHeader);
     if (!result.ok) {
       return res.status(result.status || 404).json({ ok: false, error: result.error });
     }
@@ -243,8 +244,13 @@ router.get("/media/:fileId", async (req, res, next) => {
     res.set("Cache-Control", "public, max-age=86400");
     res.set("Cross-Origin-Resource-Policy", "cross-origin");
     res.set("X-Content-Type-Options", "nosniff");
+    res.set("Accept-Ranges", "bytes");
     res.set("Content-Disposition", `inline; filename="${safeName}"`);
     res.type(safeMime);
+    if (result.status === 206 && result.contentRange) {
+      res.status(206);
+      res.set("Content-Range", result.contentRange);
+    }
     return res.send(result.buffer);
   } catch (error) {
     return next(error);
