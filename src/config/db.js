@@ -1119,6 +1119,14 @@ export async function fetchAllAdminData(_store, currentUser = null) {
   };
 }
 
+function toPublicSiteBuilder(config) {
+  return Object.fromEntries(
+    Object.entries(config || {}).filter(
+      ([key]) => key !== "rebuildWebhookUrl" && !key.startsWith("_")
+    )
+  );
+}
+
 export async function fetchPublicData() {
   await ensureDatabaseReady(false);
   const catalogRows = getCachedRows("catalog_items").filter((r) => String(r.status) === "Active");
@@ -1143,7 +1151,7 @@ export async function fetchPublicData() {
     })),
     docs: docsRows.map(mapDocsRow),
     siteContent: parseSiteContentRows(contentRows),
-    siteBuilder: parseSiteBuilderRow(contentRows),
+    siteBuilder: toPublicSiteBuilder(parseSiteBuilderRow(contentRows)),
     seoConfig: parseSeoConfigRow(contentRows),
     weeklyVelocity,
     publicSettings: settingsRow
