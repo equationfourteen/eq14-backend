@@ -1047,11 +1047,29 @@ export async function fetchSeoInsights() {
 // WEEKLY VELOCITY & IAM ADMIN USERS
 // =========================================================================
 
+const IST_DATE_FORMAT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Kolkata",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+const IST_WEEKDAY_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Kolkata",
+  weekday: "short",
+});
+
+function toIstDateKey(raw) {
+  const d = raw instanceof Date ? raw : new Date(raw);
+  if (Number.isNaN(d.getTime())) return "";
+  return IST_DATE_FORMAT.format(d);
+}
+
 export async function fetchWeeklyVelocity() {
   const countByDay = (rows) => {
     const map = new Map();
     for (const r of rows) {
-      const key = String(r.created_at || "").slice(0, 10);
+      const key = toIstDateKey(r.created_at);
       if (key) map.set(key, (map.get(key) ?? 0) + 1);
     }
     return map;
@@ -1062,17 +1080,13 @@ export async function fetchWeeklyVelocity() {
   const fMap = countByDay(getCachedRows("resource_applications"));
 
   const points = [];
-  const today = new Date();
+  const nowMs = Date.now();
   for (let offset = 6; offset >= 0; offset -= 1) {
-    const d = new Date(today);
-    d.setDate(today.getDate() - offset);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    const dateKey = `${yyyy}-${mm}-${dd}`;
+    const d = new Date(nowMs - offset * 24 * 60 * 60 * 1000);
+    const dateKey = toIstDateKey(d);
     points.push({
       dateKey,
-      label: d.toLocaleDateString("en-US", { weekday: "short" }),
+      label: IST_WEEKDAY_FORMAT.format(d),
       training: tMap.get(dateKey) ?? 0,
       events: eMap.get(dateKey) ?? 0,
       faculty: fMap.get(dateKey) ?? 0,
