@@ -130,18 +130,26 @@ registerSubmissionResource(
   "faculty:write"
 );
 
-const createCatalogSchema = z.object({
+const catalogFields = {
   division: z.enum(["Corporate Training", "Corporate Canvas"]),
   code: z.string().trim().min(1).max(16),
   title: z.string().trim().min(2).max(240),
   trackOrCategory: z.string().trim().min(1).max(120),
   formatOrScope: z.string().trim().min(1).max(160),
   summary: z.string().trim().min(4).max(2000),
-  featured: z.boolean().default(false),
-  status: z.enum(["Active", "Draft", "Paused"]).default("Draft"),
+  featured: z.boolean(),
+  status: z.enum(["Active", "Draft", "Paused"]),
+};
+
+const createCatalogSchema = z.object({
+  ...catalogFields,
+  featured: catalogFields.featured.default(false),
+  status: catalogFields.status.default("Draft"),
 });
 
-const patchCatalogSchema = createCatalogSchema.partial();
+// Keep PATCH fields free of creation `.default()` values so partial updates
+// (e.g. toggling `featured` or `status`) never overwrite omitted fields.
+const patchCatalogSchema = z.object(catalogFields).partial();
 
 router.post("/catalog", requirePermission("catalog:write"), async (req, res, next) => {
   try {
@@ -222,72 +230,93 @@ const docsGalleryImageSchema = z.object({
     .default("grid"),
 });
 
-const docsBaseFields = {
-  category: z.enum(["Article", "Blog", "News", "Achievement", "Update"]).default("Article"),
-  slug: z.string().trim().max(120).optional().default(""),
-  title: z.string().trim().max(200).optional().default(""),
-  summary: z.string().trim().max(1200).optional().default(""),
-  content: z.string().trim().max(40000).optional().default(""),
-  author: z.string().trim().max(120).optional().default("EQ14 Editorial Desk"),
-  tag: z.string().trim().max(80).optional().default(""),
+const docsPatchableFields = {
+  category: z.enum(["Article", "Blog", "News", "Achievement", "Update"]),
+  slug: z.string().trim().max(120),
+  title: z.string().trim().max(200),
+  summary: z.string().trim().max(1200),
+  content: z.string().trim().max(40000),
+  author: z.string().trim().max(120),
+  tag: z.string().trim().max(80),
   coverImageUrl: z
     .string()
     .trim()
     .max(500)
-    .optional()
-    .default("")
     .refine(isSafeMediaOrHttpUrl, "Cover image must be a valid URL or Drive media path."),
-  coverPosition: z
-    .enum(["top-banner", "hero-wide", "left-split", "right-split", "compact-inline", "none"])
-    .optional()
-    .default("top-banner"),
-  galleryImages: z.array(docsGalleryImageSchema).max(24).optional().default([]),
-  publishedDate: z.string().trim().max(32).optional().default(""),
-  featured: z.boolean().default(false),
-  showInUpdates: z.boolean().default(true),
-  status: z.enum(["Published", "Draft", "Archived"]).default("Draft"),
+  coverPosition: z.enum([
+    "top-banner",
+    "hero-wide",
+    "left-split",
+    "right-split",
+    "compact-inline",
+    "none",
+  ]),
+  galleryImages: z.array(docsGalleryImageSchema).max(24),
+  publishedDate: z.string().trim().max(32),
+  featured: z.boolean(),
+  showInUpdates: z.boolean(),
+  status: z.enum(["Published", "Draft", "Archived"]),
 };
 
-const createDocsSchema = z.object(docsBaseFields).superRefine((val, ctx) => {
-  if (val.category !== "Update" && val.title.trim().length < 2) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["title"],
-      message: "Title must be at least 2 characters.",
-    });
-  }
-  if (val.category === "Update") {
-    if (
-      !val.coverImageUrl &&
-      val.galleryImages.length === 0 &&
-      val.summary.length < 4 &&
-      val.content.length < 10
-    ) {
+const createDocsSchema = z
+  .object({
+    category: docsPatchableFields.category.default("Article"),
+    slug: docsPatchableFields.slug.optional().default(""),
+    title: docsPatchableFields.title.optional().default(""),
+    summary: docsPatchableFields.summary.optional().default(""),
+    content: docsPatchableFields.content.optional().default(""),
+    author: docsPatchableFields.author.optional().default("EQ14 Editorial Desk"),
+    tag: docsPatchableFields.tag.optional().default(""),
+    coverImageUrl: docsPatchableFields.coverImageUrl.optional().default(""),
+    coverPosition: docsPatchableFields.coverPosition.optional().default("top-banner"),
+    galleryImages: docsPatchableFields.galleryImages.optional().default([]),
+    publishedDate: docsPatchableFields.publishedDate.optional().default(""),
+    featured: docsPatchableFields.featured.default(false),
+    showInUpdates: docsPatchableFields.showInUpdates.default(true),
+    status: docsPatchableFields.status.default("Draft"),
+  })
+  .superRefine((val, ctx) => {
+    if (val.category !== "Update" && val.title.trim().length < 2) {
       ctx.addIssue({
         code: "custom",
-        path: ["coverImageUrl"],
-        message: "Please upload/provide at least one image or write an update description.",
+        path: ["title"],
+        message: "Title must be at least 2 characters.",
       });
     }
-    return;
-  }
-  if (val.summary.length < 4) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["summary"],
-      message: "Summary must be at least 4 characters.",
-    });
-  }
-  if (val.content.length < 10) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["content"],
-      message: "Content must be at least 10 characters.",
-    });
-  }
-});
+    if (val.category === "Update") {
+      if (
+        !val.coverImageUrl &&
+        val.galleryImages.length === 0 &&
+        val.summary.length < 4 &&
+        val.content.length < 10
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["coverImageUrl"],
+          message: "Please upload/provide at least one image or write an update description.",
+        });
+      }
+      return;
+    }
+    if (val.summary.length < 4) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["summary"],
+        message: "Summary must be at least 4 characters.",
+      });
+    }
+    if (val.content.length < 10) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["content"],
+        message: "Content must be at least 10 characters.",
+      });
+    }
+  });
 
-const patchDocsSchema = z.object(docsBaseFields).partial();
+// Keep PATCH fields free of creation `.default()` values so toggling `featured`
+// or `status` never resets title, summary, content, images, or status.
+const patchDocsSchema = z.object(docsPatchableFields).partial();
 
 const docsMediaSchema = z.object({
   fileName: z.string().trim().min(1).max(200).optional().default("docs-cover.jpg"),
