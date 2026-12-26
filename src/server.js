@@ -118,6 +118,15 @@ app.get("/", (_req, res) => {
   });
 });
 
+app.get("/api/ping", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({
+    ok: true,
+    service: "eq14-backend",
+    ts: Date.now(),
+  });
+});
+
 app.get("/api/health", async (_req, res) => {
   try {
     const dbMeta = await ensureDatabaseReady();
@@ -170,6 +179,36 @@ app.use((err, _req, res, _next) => {
   return res.status(status).json({ ok: false, error: rawMessage });
 });
 
+const KEEP_ALIVE_INTERVAL_MS = 10 * 60 * 1000;
+
+function startKeepAliveLoop() {
+  const rawBase =
+    process.env.KEEP_ALIVE_URL?.trim() ||
+    (process.env.NODE_ENV === "production" ? process.env.RENDER_EXTERNAL_URL?.trim() : "") ||
+    "";
+  const targetBase = rawBase.replace(/\/+$/, "");
+  if (!targetBase) return;
+
+  const timer = setInterval(async () => {
+    try {
+      const res = await fetch(`${targetBase}/api/health`, {
+        method: "GET",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        console.warn(`[keep-alive] ${targetBase}/api/health returned HTTP ${res.status}`);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.warn(`[keep-alive] ping error: ${msg}`);
+    }
+  }, KEEP_ALIVE_INTERVAL_MS);
+
+  timer.unref();
+  console.log(`[keep-alive] 10-minute ping active for ${targetBase}/api/health`);
+}
+
 app.listen(port, () => {
   console.log(`EQ14 Express Backend running on http://localhost:${port}`);
+  startKeepAliveLoop();
 });
