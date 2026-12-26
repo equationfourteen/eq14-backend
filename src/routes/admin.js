@@ -1103,9 +1103,9 @@ const seoPageSchema = z.object({
   label: z.string().trim().min(1).max(120),
   title: z.string().trim().min(1).max(180),
   description: z.string().trim().min(10).max(2000),
-  ogTitle: z.string().trim().min(1).max(180),
-  ogDescription: z.string().trim().min(10).max(2000),
-  ogImage: z.string().trim().min(1).max(400),
+  ogTitle: z.string().trim().max(180).default(""),
+  ogDescription: z.string().trim().max(2000).default(""),
+  ogImage: z.string().trim().max(400).default(""),
   indexable: z.boolean().default(true),
   follow: z.boolean().default(true),
   priority: z.number().min(0).max(1).default(0.8),
@@ -1114,14 +1114,14 @@ const seoPageSchema = z.object({
 });
 
 const faqItemSchema = z.object({
-  question: z.string().trim().min(5).max(300),
-  answer: z.string().trim().min(10).max(2000),
+  question: z.string().trim().min(2).max(300),
+  answer: z.string().trim().min(2).max(2000),
 });
 
 const faqCollectionSchema = z.object({
-  eyebrow: z.string().trim().min(2).max(100),
+  eyebrow: z.string().trim().min(1).max(100),
   heading: z.string().trim().min(2).max(160),
-  subheading: z.string().trim().min(4).max(400),
+  subheading: z.string().trim().max(400).default(""),
   path: z.string().trim().min(1).max(120),
   items: z.array(faqItemSchema).max(25),
 });
@@ -1132,7 +1132,7 @@ const seoConfigSchema = z.object({
     organization: z.object({
       name: z.string().trim().min(1).max(120),
       legalName: z.string().trim().min(1).max(160),
-      slogan: z.string().trim().min(1).max(200),
+      slogan: z.string().trim().max(200).default(""),
       description: z.string().trim().min(10).max(2000),
       email: z.string().trim().email().max(254),
       phone: z.string().trim().min(5).max(40),
