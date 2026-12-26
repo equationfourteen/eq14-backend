@@ -3,6 +3,7 @@ import { hashPassword, hasUserPermission, normalizePermissions } from "./permiss
 import { getGoogleAuthMetadata } from "./googleAuth.js";
 import {
   decodeChunkedPayload,
+  deleteSingleTabRowByKey,
   deleteTabRowsWhere,
   encodeChunkedPayload,
   exportFullDatabaseSnapshot,
@@ -305,7 +306,7 @@ export async function updateSubmissionRow(tabName, id, patch) {
 }
 
 export async function deleteSubmissionRow(tabName, id) {
-  await deleteTabRowsWhere(tabName, (r) => String(r.id) === String(id));
+  await deleteSingleTabRowByKey(tabName, "id", id);
 }
 
 // =========================================================================
@@ -341,7 +342,7 @@ export async function updateCatalogItemRow(id, patch) {
 }
 
 export async function deleteCatalogItemRow(id) {
-  await deleteTabRowsWhere("catalog_items", (r) => String(r.id) === String(id));
+  await deleteSingleTabRowByKey("catalog_items", "id", id);
 }
 
 function parseDocsGallery(raw) {
@@ -443,7 +444,7 @@ export async function updateDocsItemRow(id, patch) {
 }
 
 export async function deleteDocsItemRow(id) {
-  await deleteTabRowsWhere("docs_items", (r) => String(r.id) === String(id));
+  await deleteSingleTabRowByKey("docs_items", "id", id);
 }
 
 export async function saveSiteContentSections(sectionsObj) {
@@ -1141,7 +1142,7 @@ export async function updateAdminUserRow(id, patch) {
 }
 
 export async function deleteAdminUserRow(id) {
-  await deleteTabRowsWhere("admin_users", (r) => String(r.id) === String(id));
+  await deleteSingleTabRowByKey("admin_users", "id", id);
 }
 
 export async function recordAdminLoginTimestamp(id) {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express, { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
@@ -17,6 +18,13 @@ import { fetchDriveFileStream } from "../config/googleDrive.js";
 import { extractClientIp, extractGeo, parseUserAgent } from "../utils/visitorMeta.js";
 
 const router = Router();
+
+function generateRecordId(prefix) {
+  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto
+    .randomBytes(2)
+    .toString("hex")
+    .toUpperCase()}`;
+}
 
 // Drive file IDs are immutable, so proxied media can be cached in memory.
 const MEDIA_CACHE_MAX_BYTES = 150 * 1024 * 1024;
@@ -453,7 +461,7 @@ router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
     const pool = await ensureDatabaseReady();
 
     if (data.type === "general-contact") {
-      const id = `MSG-${Date.now().toString().slice(-4)}`;
+      const id = generateRecordId("MSG");
       await createGeneralInquiry({
         id,
         fullName: data.fullName,
@@ -474,7 +482,7 @@ router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
     }
 
     if (data.type === "industry-inquiry") {
-      const id = `TRN-${Date.now().toString().slice(-4)}`;
+      const id = generateRecordId("TRN");
       await createTrainingInquiry({
         id,
         fullName: data.fullName,
@@ -505,7 +513,7 @@ router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
     }
 
     if (data.type === "event-planning") {
-      const id = `EVT-${Date.now().toString().slice(-4)}`;
+      const id = generateRecordId("EVT");
       await createEventInquiry({
         id,
         fullName: data.fullName,
@@ -533,7 +541,7 @@ router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
       return res.status(201).json({ ok: true, id });
     }
 
-    const id = `FAC-${Date.now().toString().slice(-4)}`;
+    const id = generateRecordId("FAC");
     await createResourceApplication({
       id,
       fullName: data.fullName,

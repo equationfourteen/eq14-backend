@@ -694,6 +694,19 @@ export async function updateTabRowByKey(
   return merged;
 }
 
+export async function deleteSingleTabRowByKey(tabName, keyCol, keyVal) {
+  if (!tableCache) await loadAllTabsFromSheet();
+  const rows = [...(tableCache.get(tabName) || [])];
+  const idx = rows.findIndex((r) => String(r[keyCol]) === String(keyVal));
+  if (idx < 0) return 0;
+  rows.splice(idx, 1);
+  tableCache.set(tabName, rows);
+  lastLoadedAt = Date.now();
+  persistLocalCache();
+  if (!offlineMode) await enqueueTabWrite(tabName, () => rewriteEntireTab(tabName));
+  return 1;
+}
+
 export async function deleteTabRowsWhere(tabName, predicate) {
   if (!tableCache) await loadAllTabsFromSheet();
   const rows = tableCache.get(tabName) || [];

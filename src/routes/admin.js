@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express, { Router } from "express";
 import { z } from "zod";
 import {
@@ -154,7 +155,7 @@ const patchCatalogSchema = z.object(catalogFields).partial();
 router.post("/catalog", requirePermission("catalog:write"), async (req, res, next) => {
   try {
     const body = createCatalogSchema.parse(req.body);
-    const id = `cat-${Date.now().toString().slice(-5)}`;
+    const id = `cat-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
 
@@ -372,7 +373,7 @@ router.post(
 router.post("/docs", requirePermission("docs:write"), async (req, res, next) => {
   try {
     const body = createDocsSchema.parse(req.body);
-    const id = `doc-${Date.now().toString().slice(-5)}`;
+    const id = `doc-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
     const slug = toSlug(body.slug || body.title, id);
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
