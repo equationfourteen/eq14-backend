@@ -1102,15 +1102,15 @@ const seoPageSchema = z.object({
   path: z.string().trim().min(1).max(255),
   label: z.string().trim().min(1).max(120),
   title: z.string().trim().min(1).max(180),
-  description: z.string().trim().min(10).max(600),
+  description: z.string().trim().min(10).max(2000),
   ogTitle: z.string().trim().min(1).max(180),
-  ogDescription: z.string().trim().min(10).max(600),
+  ogDescription: z.string().trim().min(10).max(2000),
   ogImage: z.string().trim().min(1).max(400),
   indexable: z.boolean().default(true),
   follow: z.boolean().default(true),
   priority: z.number().min(0).max(1).default(0.8),
   changeFrequency: z.enum(["always", "hourly", "daily", "weekly", "monthly", "yearly", "never"]).default("monthly"),
-  keywords: z.array(keywordItemSchema).max(60),
+  keywords: z.array(keywordItemSchema).max(120),
 });
 
 const faqItemSchema = z.object({
@@ -1133,7 +1133,7 @@ const seoConfigSchema = z.object({
       name: z.string().trim().min(1).max(120),
       legalName: z.string().trim().min(1).max(160),
       slogan: z.string().trim().min(1).max(200),
-      description: z.string().trim().min(10).max(600),
+      description: z.string().trim().min(10).max(2000),
       email: z.string().trim().email().max(254),
       phone: z.string().trim().min(5).max(40),
       streetAddress: z.string().trim().min(2).max(200),

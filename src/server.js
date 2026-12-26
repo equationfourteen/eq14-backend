@@ -162,9 +162,11 @@ app.use("/api/admin", adminRouter);
 app.use((err, _req, res, _next) => {
   void _next;
   if (err instanceof z.ZodError) {
+    const issue = err.issues[0];
+    const pathPrefix = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
     return res.status(400).json({
       ok: false,
-      error: err.issues[0]?.message || "Validation failed.",
+      error: `${pathPrefix}${issue?.message || "Validation failed."}`,
     });
   }
 
