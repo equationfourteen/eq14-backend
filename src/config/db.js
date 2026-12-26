@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { DEFAULT_SEO_CONFIG, DEFAULT_SETTINGS, DEFAULT_SITE_CONTENT } from "./defaults.js";
 import { hashPassword, hasUserPermission, normalizePermissions } from "./permissions.js";
 import { getGoogleAuthMetadata } from "./googleAuth.js";
@@ -9,6 +10,7 @@ import {
   exportFullDatabaseSnapshot,
   getCachedRows,
   getLastGoogleError,
+  insertManyTabRows,
   insertTabRow,
   isOfflineMode,
   loadAllTabsFromSheet,
@@ -350,23 +352,22 @@ export async function findCrmLeadById(id) {
   return row ? mapCrmLeadRow(row) : null;
 }
 
-export async function createCrmLeadRow(item, actorUser = null) {
-  const now = new Date().toISOString();
+function buildCrmLeadRowObject(item, actorUser = null, { now = new Date().toISOString(), actionLabel = "Created lead" } = {}) {
   const actorName = String(actorUser?.fullName || actorUser?.email || "Admin Desk");
   const actorEmail = String(actorUser?.email || "admin@equation14.com");
   const actorId = String(actorUser?.id || "");
   const initialNote = String(item.notes || "").trim();
   const history = [
     {
-      id: `note-${Date.now().toString(36)}`,
+      id: `note-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`,
       authorName: actorName,
       authorEmail: actorEmail,
-      action: "Created lead",
+      action: actionLabel,
       note: initialNote || `Added ${item.fullName} (${item.company || "External"})`,
       createdAt: now,
     },
   ];
-  const rowObj = {
+  return {
     id: item.id,
     full_name: item.fullName,
     company: item.company || "",
@@ -384,8 +385,72 @@ export async function createCrmLeadRow(item, actorUser = null) {
     created_at: now,
     updated_at: now,
   };
+}
+
+export async function createCrmLeadRow(item, actorUser = null) {
+  const rowObj = buildCrmLeadRowObject(item, actorUser);
   await insertTabRow("crm_leads", rowObj);
   return mapCrmLeadRow(rowObj);
+}
+
+export async function createCrmLeadsBulk(
+  items,
+  actorUser = null,
+  { skipDuplicateEmails = true, fileName = "" } = {}
+) {
+  const now = new Date().toISOString();
+  const existingRows = getCachedRows("crm_leads");
+  const seenEmails = new Set(
+    existingRows.map((r) => String(r.email || "").trim().toLowerCase()).filter(Boolean)
+  );
+  const existingIds = new Set(existingRows.map((r) => String(r.id || "")));
+
+  const toInsert = [];
+  const skipped = [];
+  const actionLabel = fileName ? `Imported (${fileName})` : "Imported via Excel/CSV";
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const cleanEmail = String(item.email || "").trim().toLowerCase();
+
+    if (skipDuplicateEmails && cleanEmail && seenEmails.has(cleanEmail)) {
+      skipped.push({
+        rowNumber: i + 1,
+        fullName: item.fullName,
+        email: item.email || "",
+        reason: `Duplicate email (${item.email})`,
+      });
+      continue;
+    }
+
+    if (cleanEmail) seenEmails.add(cleanEmail);
+
+    let id = String(item.id || "").trim();
+    if (!id || existingIds.has(id)) {
+      id = `CRM-${Date.now().toString(36).toUpperCase()}-${crypto
+        .randomBytes(3)
+        .toString("hex")
+        .toUpperCase()}`;
+    }
+    existingIds.add(id);
+
+    toInsert.push(
+      buildCrmLeadRowObject(
+        { ...item, id },
+        actorUser,
+        { now, actionLabel }
+      )
+    );
+  }
+
+  if (toInsert.length > 0) {
+    await insertManyTabRows("crm_leads", toInsert);
+  }
+
+  return {
+    created: toInsert.map(mapCrmLeadRow),
+    skipped,
+  };
 }
 
 export async function updateCrmLeadRow(id, patch, actorUser = null) {

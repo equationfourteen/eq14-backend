@@ -411,28 +411,38 @@ async function rewriteEntireTab(tabName) {
   }
 }
 
-async function appendSingleRowToSheet(tabName, rowObj) {
+async function appendManyRowsToSheet(tabName, rowObjs) {
+  if (!Array.isArray(rowObjs) || rowObjs.length === 0) return;
   const cols = TABLE_SCHEMAS[tabName];
   const spreadsheetId = getGoogleSpreadsheetId();
   const sheetName = sheetTab(tabName);
   const lastCol = colIndexToLetter(cols.length - 1);
-  const res = await googleFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${sheetName}!A:${lastCol}`
-    )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        range: `${sheetName}!A:${lastCol}`,
-        values: [rowObjectToArray(tabName, rowObj)],
-      }),
+  const chunkSize = 500;
+
+  for (let i = 0; i < rowObjs.length; i += chunkSize) {
+    const chunk = rowObjs.slice(i, i + chunkSize);
+    const res = await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${sheetName}!A:${lastCol}`
+      )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          range: `${sheetName}!A:${lastCol}`,
+          values: chunk.map((rowObj) => rowObjectToArray(tabName, rowObj)),
+        }),
+      }
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Failed appending batch rows to ${sheetName}: ${res.status} ${errText}`);
     }
-  );
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Failed appending row to ${sheetName}: ${res.status} ${errText}`);
   }
+}
+
+async function appendSingleRowToSheet(tabName, rowObj) {
+  return appendManyRowsToSheet(tabName, [rowObj]);
 }
 
 async function updateSingleRowInSheet(tabName, oneBasedSheetRow, rowObj) {
@@ -620,6 +630,27 @@ export async function insertTabRow(tabName, rowObj, { deferSheetSync = false } =
 
   await enqueueTabWrite(tabName, () => appendSingleRowToSheet(tabName, normalized));
   return normalized;
+}
+
+export async function insertManyTabRows(tabName, rowObjs, { deferSheetSync = false } = {}) {
+  if (!Array.isArray(rowObjs) || rowObjs.length === 0) return [];
+  if (!tableCache) await loadAllTabsFromSheet();
+  const rows = tableCache.get(tabName) || [];
+  const normalizedList = rowObjs.map((rowObj) =>
+    arrayToRowObject(tabName, rowObjectToArray(tabName, rowObj))
+  );
+  rows.push(...normalizedList);
+  tableCache.set(tabName, rows);
+  lastLoadedAt = Date.now();
+  persistLocalCache();
+
+  if (deferSheetSync || offlineMode) {
+    if (!offlineMode) scheduleDebouncedRewrite(tabName);
+    return normalizedList;
+  }
+
+  await enqueueTabWrite(tabName, () => appendManyRowsToSheet(tabName, normalizedList));
+  return normalizedList;
 }
 
 export async function upsertTabRow(

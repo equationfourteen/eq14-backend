@@ -7,6 +7,7 @@ import {
   createAdminUserRow,
   createCatalogItemRow,
   createCrmLeadRow,
+  createCrmLeadsBulk,
   createDocsItemRow,
   deleteAdminUserRow,
   deleteCatalogItemRow,
@@ -189,6 +190,50 @@ router.get("/crm", requirePermission("crm:read"), async (req, res, next) => {
     return next(error);
   }
 });
+
+const bulkCrmImportSchema = z.object({
+  rows: z.array(createCrmLeadSchema).min(1, "Select at least 1 lead row to import.").max(1000, "Import at most 1,000 leads per batch."),
+  skipDuplicateEmails: z.boolean().optional().default(true),
+  fileName: z.string().trim().max(160).optional().default(""),
+});
+
+router.post(
+  "/crm/import",
+  express.json({ limit: "8mb" }),
+  requirePermission("crm:write"),
+  async (req, res, next) => {
+    try {
+      const body = bulkCrmImportSchema.parse(req.body);
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+
+      const { created, skipped } = await createCrmLeadsBulk(body.rows, req.adminUser, {
+        skipDuplicateEmails: body.skipDuplicateEmails,
+        fileName: body.fileName,
+      });
+
+      const fileLabel = body.fileName || "Excel/CSV";
+      await appendAuditEntry(
+        pool,
+        actor,
+        `Bulk imported ${created.length} CRM lead${created.length === 1 ? "" : "s"}${
+          skipped.length > 0 ? ` (${skipped.length} duplicate${skipped.length === 1 ? "" : "s"} skipped)` : ""
+        }`,
+        fileLabel
+      );
+
+      return res.status(201).json({
+        ok: true,
+        importedCount: created.length,
+        skippedCount: skipped.length,
+        skipped,
+        leads: created,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
 
 router.post("/crm", requirePermission("crm:write"), async (req, res, next) => {
   try {
