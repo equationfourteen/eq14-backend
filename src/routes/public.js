@@ -240,9 +240,10 @@ router.get("/llms.txt", async (_req, res, next) => {
             "## Published EQ14 Docs, Insights & Updates",
             ...docs.map((doc) => {
               const slugKey = encodeURIComponent(doc.slug || doc.id);
+              const label = String(doc.title || "").trim() || "EQ14 Photo Update";
               const meta = [doc.category, doc.tag, doc.publishedDate].filter(Boolean).join(" | ");
               const summary = doc.summary ? `: ${String(doc.summary).trim()}` : "";
-              return `- [${doc.title}](${siteUrl}/docs/${slugKey}/) (${meta})${summary}`;
+              return `- [${label}](${siteUrl}/docs/${slugKey}/) (${meta})${summary}`;
             }),
           ].join("\n")
         : "";
