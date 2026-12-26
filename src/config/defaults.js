@@ -327,7 +327,13 @@ export const DEFAULT_SEO_CONFIG = {
   },
   gscConfig: {
     connected: false,
-    siteUrl: "https://equation14.com/",
+    siteUrl: (process.env.GSC_SITE_URL || "https://www.equation14.com/").trim(),
+    lastSyncedAt: "",
+  },
+  ga4Config: {
+    connected: false,
+    propertyId: (process.env.GA4_PROPERTY_ID || "").trim(),
+    measurementId: (process.env.GA4_MEASUREMENT_ID || "G-3V20G0TXMF").trim(),
     lastSyncedAt: "",
   },
 };

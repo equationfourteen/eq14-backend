@@ -271,3 +271,76 @@ export async function googleDriveWriteFetch(url, options = {}) {
     signal: options.signal ?? AbortSignal.timeout(60000),
   });
 }
+
+const scopedTokenCache = new Map();
+
+/**
+ * Mints and caches a read-only Service Account OAuth token for an arbitrary Google API scope.
+ */
+async function mintScopedServiceAccountToken(scope, label) {
+  const cached = scopedTokenCache.get(scope);
+  if (cached && Date.now() < cached.expiryMs) {
+    return cached.token;
+  }
+
+  const creds = loadServiceAccountCredentials();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = encodeBase64UrlJson({ alg: "RS256", typ: "JWT" });
+  const claimSet = encodeBase64UrlJson({
+    iss: creds.client_email,
+    scope,
+    aud: "https://oauth2.googleapis.com/token",
+    iat: nowSec,
+    exp: nowSec + 3600,
+  });
+
+  const unsignedJwt = `${header}.${claimSet}`;
+  const signature = crypto
+    .createSign("RSA-SHA256")
+    .update(unsignedJwt)
+    .sign(creds.private_key, "base64url");
+
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: `${unsignedJwt}.${signature}`,
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  const data = await response.json();
+  if (!response.ok || !data.access_token) {
+    const detail = data?.error_description || data?.error || `HTTP ${response.status}`;
+    throw new Error(`${label} Service Account OAuth failed: ${detail}`);
+  }
+  const expiresInSec = Number(data.expires_in || 3600);
+  const token = String(data.access_token);
+  scopedTokenCache.set(scope, {
+    token,
+    expiryMs: Date.now() + Math.max(60, expiresInSec - 300) * 1000,
+  });
+  return token;
+}
+
+/**
+ * Mints a read-only Search Console access token via the configured Service Account.
+ * Works once the Service Account email is added as a user in Google Search Console.
+ */
+export function getSearchConsoleAccessToken() {
+  return mintScopedServiceAccountToken(
+    "https://www.googleapis.com/auth/webmasters.readonly",
+    "Search Console"
+  );
+}
+
+/**
+ * Mints a read-only Google Analytics 4 Data API access token via the Service Account.
+ * Works once the Service Account email has Viewer access on the GA4 property.
+ */
+export function getAnalyticsAccessToken() {
+  return mintScopedServiceAccountToken(
+    "https://www.googleapis.com/auth/analytics.readonly",
+    "Google Analytics"
+  );
+}

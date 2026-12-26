@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "dev": "node --watch-path=src --env-file-if-exists=.env src/server.js",
     "start": "node --env-file-if-exists=.env src/server.js",
     "db:init": "node --env-file-if-exists=.env db/init.mjs",
     "check": "node --check src/server.js",

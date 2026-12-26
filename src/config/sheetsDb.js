@@ -102,6 +102,8 @@ export const TABLE_SCHEMAS = {
     "status",
     "created_at",
     "updated_at",
+    "cover_position",
+    "gallery_images",
   ],
   site_content: [
     "section_key",
@@ -601,36 +603,62 @@ export async function insertTabRow(tabName, rowObj, { deferSheetSync = false } =
   return normalized;
 }
 
-export async function upsertTabRow(tabName, keyCol, rowObj, { deferSheetSync = false } = {}) {
+export async function upsertTabRow(
+  tabName,
+  keyCol,
+  rowObj,
+  { deferSheetSync = false, requireRemote = false } = {}
+) {
   if (!tableCache) await loadAllTabsFromSheet();
+  if (!deferSheetSync && offlineMode && process.env.GOOGLE_SPREADSHEET_ID) {
+    // Recover from transient read errors before computing row positions for Google Sheets writes.
+    await loadAllTabsFromSheet(true);
+    if (offlineMode && requireRemote) {
+      throw new Error(lastGoogleError || "Google Sheets is currently unreachable. Changes were not published.");
+    }
+  }
+
   const rows = tableCache.get(tabName) || [];
   const keyVal = String(rowObj[keyCol] ?? "");
   const existingIdx = rows.findIndex((r) => String(r[keyCol]) === keyVal);
   const normalized = arrayToRowObject(tabName, rowObjectToArray(tabName, rowObj));
 
   if (existingIdx >= 0) {
-    rows[existingIdx] = { ...rows[existingIdx], ...normalized };
-    tableCache.set(tabName, rows);
-    lastLoadedAt = Date.now();
-    persistLocalCache();
+    const updatedRow = { ...rows[existingIdx], ...normalized };
     if (deferSheetSync || offlineMode) {
+      rows[existingIdx] = updatedRow;
+      tableCache.set(tabName, rows);
+      lastLoadedAt = Date.now();
+      persistLocalCache();
       if (!offlineMode) scheduleDebouncedRewrite(tabName);
     } else {
       await enqueueTabWrite(tabName, () =>
-        updateSingleRowInSheet(tabName, existingIdx + 2, rows[existingIdx])
+        updateSingleRowInSheet(tabName, existingIdx + 2, updatedRow)
       );
+      rows[existingIdx] = updatedRow;
+      tableCache.set(tabName, rows);
+      lastLoadedAt = Date.now();
+      offlineMode = false;
+      lastGoogleError = "";
+      persistLocalCache();
     }
-    return rows[existingIdx];
+    return updatedRow;
   }
 
-  rows.push(normalized);
-  tableCache.set(tabName, rows);
-  lastLoadedAt = Date.now();
-  persistLocalCache();
   if (deferSheetSync || offlineMode) {
+    rows.push(normalized);
+    tableCache.set(tabName, rows);
+    lastLoadedAt = Date.now();
+    persistLocalCache();
     if (!offlineMode) scheduleDebouncedRewrite(tabName);
   } else {
     await enqueueTabWrite(tabName, () => appendSingleRowToSheet(tabName, normalized));
+    rows.push(normalized);
+    tableCache.set(tabName, rows);
+    lastLoadedAt = Date.now();
+    offlineMode = false;
+    lastGoogleError = "";
+    persistLocalCache();
   }
   return normalized;
 }

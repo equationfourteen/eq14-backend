@@ -75,13 +75,18 @@ app.use(
 );
 
 const standardJsonParser = express.json({ limit: "64kb" });
+const docsJsonParser = express.json({ limit: "512kb" });
 app.use((req, res, next) => {
   if (
     req.path === "/api/admin/storage/upload" ||
     req.path === "/api/admin/profile/avatar" ||
-    req.path === "/api/admin/site-builder/media"
+    req.path === "/api/admin/site-builder/media" ||
+    req.path === "/api/admin/docs/media"
   ) {
     return next();
+  }
+  if (req.path === "/api/admin/docs" || req.path.startsWith("/api/admin/docs/")) {
+    return docsJsonParser(req, res, next);
   }
   return standardJsonParser(req, res, next);
 });

@@ -226,8 +226,27 @@ router.get("/llms.txt", async (_req, res, next) => {
     res.set("Cache-Control", "public, max-age=60");
     res.type("text/plain; charset=utf-8");
     const pool = await ensureDatabaseReady();
-    const seoConfig = await getSeoConfig(pool);
-    return res.send(seoConfig.geo.llmsTxt || "");
+    const [seoConfig, publicData] = await Promise.all([
+      getSeoConfig(pool),
+      fetchPublicData(pool),
+    ]);
+    const siteUrl = (process.env.PUBLIC_SITE_URL || "https://www.equation14.com").replace(/\/+$/, "");
+    const baseTxt = String(seoConfig.geo.llmsTxt || "").trimEnd();
+    const docs = Array.isArray(publicData?.docs) ? publicData.docs.slice(0, 30) : [];
+    const docsBlock =
+      docs.length > 0
+        ? [
+            "",
+            "## Published EQ14 Docs, Insights & Updates",
+            ...docs.map((doc) => {
+              const slugKey = encodeURIComponent(doc.slug || doc.id);
+              const meta = [doc.category, doc.tag, doc.publishedDate].filter(Boolean).join(" | ");
+              const summary = doc.summary ? `: ${String(doc.summary).trim()}` : "";
+              return `- [${doc.title}](${siteUrl}/docs/${slugKey}/) (${meta})${summary}`;
+            }),
+          ].join("\n")
+        : "";
+    return res.send(`${baseTxt}${docsBlock ? `\n${docsBlock}` : ""}\n`);
   } catch (error) {
     return next(error);
   }
@@ -246,12 +265,13 @@ router.get("/robots.txt", async (_req, res, next) => {
       lines.push("Disallow: /api/");
       lines.push("");
     }
+    const siteUrl = (process.env.PUBLIC_SITE_URL || "https://www.equation14.com").replace(/\/+$/, "");
     lines.push("User-agent: *");
     lines.push("Allow: /");
     lines.push("Disallow: /api/");
     lines.push("");
-    lines.push("Host: https://equation14.com");
-    lines.push("Sitemap: https://equation14.com/sitemap.xml");
+    lines.push(`Host: ${siteUrl}`);
+    lines.push(`Sitemap: ${siteUrl}/sitemap.xml`);
     return res.send(lines.join("\n"));
   } catch (error) {
     return next(error);
@@ -260,18 +280,29 @@ router.get("/robots.txt", async (_req, res, next) => {
 
 router.get("/sitemap.xml", async (_req, res, next) => {
   try {
-    res.set("Cache-Control", "public, max-age=60");
+    res.set("Cache-Control", "no-store");
     res.type("application/xml; charset=utf-8");
     const pool = await ensureDatabaseReady();
-    const seoConfig = await getSeoConfig(pool);
+    const [seoConfig, publicData] = await Promise.all([
+      getSeoConfig(pool),
+      fetchPublicData(pool),
+    ]);
+    const siteUrl = (process.env.PUBLIC_SITE_URL || "https://www.equation14.com").replace(/\/+$/, "");
     const nowIso = new Date().toISOString();
-    const urls = (seoConfig.pages || [])
+    const pageUrls = (seoConfig.pages || [])
       .filter((p) => p.indexable !== false)
       .map((p) => {
         const cleanPath = p.path === "/" ? "/" : p.path.endsWith("/") ? p.path : `${p.path}/`;
-        return `  <url>\n    <loc>https://equation14.com${cleanPath}</loc>\n    <lastmod>${nowIso}</lastmod>\n    <changefreq>${p.changeFrequency || "monthly"}</changefreq>\n    <priority>${Number(p.priority ?? 0.7).toFixed(1)}</priority>\n  </url>`;
-      })
-      .join("\n");
+        return `  <url>\n    <loc>${siteUrl}${cleanPath}</loc>\n    <lastmod>${nowIso}</lastmod>\n    <changefreq>${p.changeFrequency || "monthly"}</changefreq>\n    <priority>${Number(p.priority ?? 0.7).toFixed(1)}</priority>\n  </url>`;
+      });
+    const docUrls = (Array.isArray(publicData?.docs) ? publicData.docs : []).map((doc) => {
+      const slugKey = encodeURIComponent(doc.slug || doc.id);
+      const lastMod = doc.updatedAt || doc.publishedDate || nowIso;
+      const freq = doc.category === "News" || doc.category === "Update" ? "weekly" : "monthly";
+      const prio = doc.featured ? "0.85" : "0.75";
+      return `  <url>\n    <loc>${siteUrl}/docs/${slugKey}/</loc>\n    <lastmod>${lastMod}</lastmod>\n    <changefreq>${freq}</changefreq>\n    <priority>${prio}</priority>\n  </url>`;
+    });
+    const urls = [...pageUrls, ...docUrls].join("\n");
     return res.send(
       `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`
     );

@@ -97,6 +97,18 @@ export function normalizeSeoConfig(raw) {
     gscConfig: {
       ...fallback.gscConfig,
       ...(raw.gscConfig || {}),
+      siteUrl:
+        (raw.gscConfig?.siteUrl || "").trim() ||
+        (process.env.GSC_SITE_URL || fallback.gscConfig.siteUrl).trim(),
+    },
+    ga4Config: {
+      ...fallback.ga4Config,
+      ...(raw.ga4Config || {}),
+      propertyId:
+        (raw.ga4Config?.propertyId || "").trim() || (process.env.GA4_PROPERTY_ID || "").trim(),
+      measurementId:
+        (raw.ga4Config?.measurementId || "").trim() ||
+        (process.env.GA4_MEASUREMENT_ID || fallback.ga4Config.measurementId).trim(),
     },
   };
 }
@@ -332,6 +344,17 @@ export async function deleteCatalogItemRow(id) {
   await deleteTabRowsWhere("catalog_items", (r) => String(r.id) === String(id));
 }
 
+function parseDocsGallery(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function mapDocsRow(r) {
   return {
     id: String(r.id),
@@ -343,6 +366,8 @@ function mapDocsRow(r) {
     author: String(r.author || "EQ14 Editorial Desk"),
     tag: String(r.tag || ""),
     coverImageUrl: String(r.cover_image_url || ""),
+    coverPosition: String(r.cover_position || "top-banner"),
+    galleryImages: parseDocsGallery(r.gallery_images),
     publishedDate: String(r.published_date || ""),
     featured: boolFlag(r.featured),
     showInUpdates:
@@ -370,7 +395,7 @@ export async function findDocsItemById(id) {
 
 export async function createDocsItemRow(item) {
   const now = new Date().toISOString();
-  await insertTabRow("docs_items", {
+  const rowObj = {
     id: item.id,
     category: item.category,
     slug: item.slug,
@@ -386,7 +411,11 @@ export async function createDocsItemRow(item) {
     status: item.status,
     created_at: now,
     updated_at: now,
-  });
+    cover_position: item.coverPosition || "top-banner",
+    gallery_images: JSON.stringify(Array.isArray(item.galleryImages) ? item.galleryImages : []),
+  };
+  await insertTabRow("docs_items", rowObj);
+  return mapDocsRow(rowObj);
 }
 
 export async function updateDocsItemRow(id, patch) {
@@ -399,11 +428,18 @@ export async function updateDocsItemRow(id, patch) {
   if (patch.author !== undefined) dbPatch.author = patch.author;
   if (patch.tag !== undefined) dbPatch.tag = patch.tag;
   if (patch.coverImageUrl !== undefined) dbPatch.cover_image_url = patch.coverImageUrl;
+  if (patch.coverPosition !== undefined) dbPatch.cover_position = patch.coverPosition;
+  if (patch.galleryImages !== undefined) {
+    dbPatch.gallery_images = JSON.stringify(
+      Array.isArray(patch.galleryImages) ? patch.galleryImages : []
+    );
+  }
   if (patch.publishedDate !== undefined) dbPatch.published_date = patch.publishedDate;
   if (patch.featured !== undefined) dbPatch.featured = patch.featured ? "1" : "0";
   if (patch.showInUpdates !== undefined) dbPatch.show_in_updates = patch.showInUpdates ? "1" : "0";
   if (patch.status !== undefined) dbPatch.status = patch.status;
   await updateTabRowByKey("docs_items", "id", id, dbPatch);
+  return findDocsItemById(id);
 }
 
 export async function deleteDocsItemRow(id) {
@@ -412,13 +448,90 @@ export async function deleteDocsItemRow(id) {
 
 export async function saveSiteContentSections(sectionsObj) {
   const now = new Date().toISOString();
+  const requireRemote = Boolean(process.env.GOOGLE_SPREADSHEET_ID);
   for (const [key, payload] of Object.entries(sectionsObj)) {
     const encoded = encodeChunkedPayload(JSON.stringify(payload));
-    await upsertTabRow("site_content", "section_key", {
-      section_key: key,
-      ...encoded,
-      updated_at: now,
-    });
+    await upsertTabRow(
+      "site_content",
+      "section_key",
+      {
+        section_key: key,
+        ...encoded,
+        updated_at: now,
+      },
+      { requireRemote }
+    );
+  }
+
+  // Keep site_builder aligned if /content updates Hero, About, or Contact.
+  const existingBuilder = parseSiteBuilderRow(getCachedRows("site_content"));
+  if (existingBuilder && Object.keys(existingBuilder).length > 0) {
+    const nextBuilder = { ...existingBuilder };
+    if (sectionsObj.hero) {
+      const prevHero = (existingBuilder.heroContent && typeof existingBuilder.heroContent === "object")
+        ? existingBuilder.heroContent
+        : {};
+      nextBuilder.heroContent = {
+        ...prevHero,
+        headlineLines: sectionsObj.hero.headlineLines ?? prevHero.headlineLines,
+        supportingCopy: sectionsObj.hero.supportingCopy ?? prevHero.supportingCopy,
+        primaryCta: {
+          ...(prevHero.primaryCta || {}),
+          label: sectionsObj.hero.primaryCtaLabel ?? prevHero.primaryCta?.label,
+        },
+        secondaryCta: {
+          ...(prevHero.secondaryCta || {}),
+          label: sectionsObj.hero.secondaryCtaLabel ?? prevHero.secondaryCta?.label,
+        },
+      };
+    }
+    if (sectionsObj.about) {
+      const prevUi = (existingBuilder.ui && typeof existingBuilder.ui === "object") ? existingBuilder.ui : {};
+      const prevAboutUi = (prevUi.aboutSection && typeof prevUi.aboutSection === "object") ? prevUi.aboutSection : {};
+      nextBuilder.ui = {
+        ...prevUi,
+        aboutSection: {
+          ...prevAboutUi,
+          eyebrow: sectionsObj.about.eyebrow ?? prevAboutUi.eyebrow,
+          heading: sectionsObj.about.title ?? prevAboutUi.heading,
+          updatesHeading: sectionsObj.about.updatesHeading ?? prevAboutUi.updatesHeading,
+        },
+      };
+      if (Array.isArray(sectionsObj.about.statementParagraphs)) {
+        const prevCfg = (existingBuilder.siteConfig && typeof existingBuilder.siteConfig === "object")
+          ? existingBuilder.siteConfig
+          : {};
+        nextBuilder.siteConfig = {
+          ...prevCfg,
+          brandStatementParagraphs: sectionsObj.about.statementParagraphs,
+        };
+      }
+    }
+    if (sectionsObj.contact) {
+      const prevCfg = (existingBuilder.siteConfig && typeof existingBuilder.siteConfig === "object")
+        ? existingBuilder.siteConfig
+        : {};
+      nextBuilder.siteConfig = {
+        ...prevCfg,
+        contact: {
+          ...(prevCfg.contact || {}),
+          emailPlaceholder: sectionsObj.contact.email ?? prevCfg.contact?.emailPlaceholder,
+          phonePlaceholder: sectionsObj.contact.phone ?? prevCfg.contact?.phonePlaceholder,
+          locationPlaceholder: sectionsObj.contact.address ?? prevCfg.contact?.locationPlaceholder,
+        },
+      };
+    }
+    const encodedBuilder = encodeChunkedPayload(JSON.stringify(nextBuilder));
+    await upsertTabRow(
+      "site_content",
+      "section_key",
+      {
+        section_key: "site_builder",
+        ...encodedBuilder,
+        updated_at: now,
+      },
+      { requireRemote }
+    );
   }
 }
 
@@ -644,23 +757,87 @@ export async function getSiteBuilderConfig() {
 }
 
 export async function saveSiteBuilderConfig(_store, config) {
+  const now = new Date().toISOString();
+  const requireRemote = Boolean(process.env.GOOGLE_SPREADSHEET_ID);
   const encoded = encodeChunkedPayload(JSON.stringify(config));
-  await upsertTabRow("site_content", "section_key", {
-    section_key: "site_builder",
-    ...encoded,
-    updated_at: new Date().toISOString(),
-  });
+  await upsertTabRow(
+    "site_content",
+    "section_key",
+    {
+      section_key: "site_builder",
+      ...encoded,
+      updated_at: now,
+    },
+    { requireRemote }
+  );
+
+  // Mirror Hero, About, and Contact overrides back into site_content so both views match.
+  const currentContent = parseSiteContentRows(getCachedRows("site_content"));
+  const syncedSections = {};
+  if (config.heroContent && typeof config.heroContent === "object") {
+    syncedSections.hero = {
+      ...currentContent.hero,
+      headlineLines: Array.isArray(config.heroContent.headlineLines)
+        ? config.heroContent.headlineLines
+        : currentContent.hero.headlineLines,
+      supportingCopy: config.heroContent.supportingCopy ?? currentContent.hero.supportingCopy,
+      primaryCtaLabel: config.heroContent.primaryCta?.label ?? currentContent.hero.primaryCtaLabel,
+      secondaryCtaLabel: config.heroContent.secondaryCta?.label ?? currentContent.hero.secondaryCtaLabel,
+    };
+  }
+  const aboutUi = config.ui?.aboutSection;
+  const statementParagraphs = config.siteConfig?.brandStatementParagraphs;
+  if (
+    (aboutUi && typeof aboutUi === "object") ||
+    Array.isArray(statementParagraphs)
+  ) {
+    syncedSections.about = {
+      ...currentContent.about,
+      ...(aboutUi?.eyebrow !== undefined ? { eyebrow: aboutUi.eyebrow } : {}),
+      ...(aboutUi?.heading !== undefined ? { title: aboutUi.heading } : {}),
+      ...(aboutUi?.updatesHeading !== undefined ? { updatesHeading: aboutUi.updatesHeading } : {}),
+      ...(Array.isArray(statementParagraphs) ? { statementParagraphs } : {}),
+    };
+  }
+  const contactCfg = config.siteConfig?.contact;
+  if (contactCfg && typeof contactCfg === "object") {
+    syncedSections.contact = {
+      ...currentContent.contact,
+      ...(contactCfg.emailPlaceholder !== undefined ? { email: contactCfg.emailPlaceholder } : {}),
+      ...(contactCfg.phonePlaceholder !== undefined ? { phone: contactCfg.phonePlaceholder } : {}),
+      ...(contactCfg.locationPlaceholder !== undefined ? { address: contactCfg.locationPlaceholder } : {}),
+    };
+  }
+  for (const [key, payload] of Object.entries(syncedSections)) {
+    const sectionEncoded = encodeChunkedPayload(JSON.stringify(payload));
+    await upsertTabRow(
+      "site_content",
+      "section_key",
+      {
+        section_key: key,
+        ...sectionEncoded,
+        updated_at: now,
+      },
+      { requireRemote }
+    );
+  }
   return config;
 }
 
 export async function saveSeoConfig(_store, seoConfig) {
   const normalized = normalizeSeoConfig(seoConfig);
   const encoded = encodeChunkedPayload(JSON.stringify(normalized));
-  await upsertTabRow("site_content", "section_key", {
-    section_key: "seo_config",
-    ...encoded,
-    updated_at: new Date().toISOString(),
-  });
+  const requireRemote = Boolean(process.env.GOOGLE_SPREADSHEET_ID);
+  await upsertTabRow(
+    "site_content",
+    "section_key",
+    {
+      section_key: "seo_config",
+      ...encoded,
+      updated_at: new Date().toISOString(),
+    },
+    { requireRemote }
+  );
   return normalized;
 }
 
@@ -727,6 +904,52 @@ function classifyReferrerChannel(rawRef) {
   if (ref.includes("linkedin.com") || ref.includes("lnkd.in")) return "LinkedIn";
   if (ref.includes("whatsapp") || ref.includes("wa.me")) return "WhatsApp";
   return "Referral / Other";
+}
+
+async function saveSnapshotSection(sectionKey, data) {
+  const requireRemote = Boolean(process.env.GOOGLE_SPREADSHEET_ID);
+  const encoded = encodeChunkedPayload(JSON.stringify(data));
+  await upsertTabRow(
+    "site_content",
+    "section_key",
+    {
+      section_key: sectionKey,
+      ...encoded,
+      updated_at: new Date().toISOString(),
+    },
+    { requireRemote }
+  );
+  return data;
+}
+
+function parseSnapshotSection(rows, sectionKey) {
+  for (const row of rows) {
+    if (String(row.section_key) === sectionKey) {
+      try {
+        const parsed = JSON.parse(decodeChunkedPayload(row));
+        return parsed && typeof parsed === "object" ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export async function saveGa4Insights(_store, ga4Data) {
+  return saveSnapshotSection("ga4_insights", ga4Data);
+}
+
+export function parseGa4InsightsRow(rows) {
+  return parseSnapshotSection(rows, "ga4_insights");
+}
+
+export async function saveGscInsights(_store, gscData) {
+  return saveSnapshotSection("gsc_insights", gscData);
+}
+
+export function parseGscInsightsRow(rows) {
+  return parseSnapshotSection(rows, "gsc_insights");
 }
 
 export async function fetchSeoInsights() {
@@ -803,6 +1026,19 @@ export async function fetchSeoInsights() {
       .sort((a, b) => b.views - a.views),
     capturedQueries: [...capturedQueriesMap.values()].sort((a, b) => b.hits - a.hits),
     totalTrackedSessions: sessionRows.length,
+    ga4Insights: parseGa4InsightsRow(getCachedRows("site_content")),
+    gscInsights: parseGscInsightsRow(getCachedRows("site_content")),
+    integrationHealth: {
+      databaseProvider: isOfflineMode() ? "local-file" : "google-sheets",
+      spreadsheetId: (process.env.GOOGLE_SPREADSHEET_ID || "").trim(),
+      serviceAccountEmail: getGoogleAuthMetadata().clientEmail || "",
+      googleError: isOfflineMode() ? getLastGoogleError() : "",
+      gscSiteUrl: (process.env.GSC_SITE_URL || "https://www.equation14.com/").trim(),
+      ga4MeasurementId: (process.env.GA4_MEASUREMENT_ID || "G-3V20G0TXMF").trim(),
+      ga4PropertyId: (process.env.GA4_PROPERTY_ID || "").trim(),
+      hasEnvGscToken: Boolean((process.env.GSC_ACCESS_TOKEN || "").trim()),
+      hasEnvGa4Token: Boolean((process.env.GA4_ACCESS_TOKEN || "").trim()),
+    },
   };
 }
 
@@ -1137,6 +1373,44 @@ export async function fetchPublicData() {
   const settingsRow = getCachedRows("admin_settings")[0] || null;
   const weeklyVelocity = await fetchWeeklyVelocity();
 
+  const siteContent = parseSiteContentRows(contentRows);
+  const siteBuilder = toPublicSiteBuilder(parseSiteBuilderRow(contentRows));
+
+  if (siteBuilder.heroContent && typeof siteBuilder.heroContent === "object") {
+    siteContent.hero = {
+      ...siteContent.hero,
+      headlineLines: Array.isArray(siteBuilder.heroContent.headlineLines)
+        ? siteBuilder.heroContent.headlineLines
+        : siteContent.hero.headlineLines,
+      supportingCopy: siteBuilder.heroContent.supportingCopy ?? siteContent.hero.supportingCopy,
+      primaryCtaLabel: siteBuilder.heroContent.primaryCta?.label ?? siteContent.hero.primaryCtaLabel,
+      secondaryCtaLabel: siteBuilder.heroContent.secondaryCta?.label ?? siteContent.hero.secondaryCtaLabel,
+    };
+  }
+  if (siteBuilder.ui?.aboutSection && typeof siteBuilder.ui.aboutSection === "object") {
+    siteContent.about = {
+      ...siteContent.about,
+      eyebrow: siteBuilder.ui.aboutSection.eyebrow ?? siteContent.about.eyebrow,
+      title: siteBuilder.ui.aboutSection.heading ?? siteContent.about.title,
+      updatesHeading: siteBuilder.ui.aboutSection.updatesHeading ?? siteContent.about.updatesHeading,
+    };
+  }
+  if (siteBuilder.siteConfig && typeof siteBuilder.siteConfig === "object") {
+    if (Array.isArray(siteBuilder.siteConfig.brandStatementParagraphs)) {
+      siteContent.about = {
+        ...siteContent.about,
+        statementParagraphs: siteBuilder.siteConfig.brandStatementParagraphs,
+      };
+    }
+    if (siteBuilder.siteConfig.contact && typeof siteBuilder.siteConfig.contact === "object") {
+      siteContent.contact = {
+        email: siteBuilder.siteConfig.contact.emailPlaceholder ?? siteContent.contact.email,
+        phone: siteBuilder.siteConfig.contact.phonePlaceholder ?? siteContent.contact.phone,
+        address: siteBuilder.siteConfig.contact.locationPlaceholder ?? siteContent.contact.address,
+      };
+    }
+  }
+
   return {
     catalog: catalogRows.map((r) => ({
       id: String(r.id),
@@ -1150,8 +1424,8 @@ export async function fetchPublicData() {
       status: String(r.status),
     })),
     docs: docsRows.map(mapDocsRow),
-    siteContent: parseSiteContentRows(contentRows),
-    siteBuilder: toPublicSiteBuilder(parseSiteBuilderRow(contentRows)),
+    siteContent,
+    siteBuilder,
     seoConfig: parseSeoConfigRow(contentRows),
     weeklyVelocity,
     publicSettings: settingsRow

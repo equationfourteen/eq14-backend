@@ -22,6 +22,8 @@ import {
   getSiteBuilderConfig,
   listAdminUsers,
   saveAdminSettings,
+  saveGa4Insights,
+  saveGscInsights,
   saveSeoConfig,
   saveSiteBuilderConfig,
   saveSiteContentSections,
@@ -31,7 +33,11 @@ import {
   updateSubmissionRow,
   upsertKeywordMetrics,
 } from "../config/db.js";
-import { getGoogleAuthMetadata } from "../config/googleAuth.js";
+import {
+  getAnalyticsAccessToken,
+  getGoogleAuthMetadata,
+  getSearchConsoleAccessToken,
+} from "../config/googleAuth.js";
 import { deleteDriveFile, inspectDriveStorage, uploadFileToDrive } from "../config/googleDrive.js";
 import { hashPassword, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
 import { requireAdmin, requirePermission } from "../middleware/auth.js";
@@ -201,10 +207,25 @@ function isSafeMediaOrHttpUrl(value) {
   }
 }
 
+const docsGalleryImageSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine(isSafeMediaOrHttpUrl, "Gallery image must be a valid URL or Drive media path."),
+  caption: z.string().trim().max(300).optional().default(""),
+  layout: z
+    .enum(["grid", "full-width", "left-float", "right-float"])
+    .optional()
+    .default("grid"),
+});
+
 const docsBaseFields = {
   category: z.enum(["Article", "Blog", "News", "Achievement", "Update"]).default("Article"),
   slug: z.string().trim().max(120).optional().default(""),
-  title: z.string().trim().min(2).max(200),
+  title: z.string().trim().max(200).optional().default(""),
   summary: z.string().trim().max(1200).optional().default(""),
   content: z.string().trim().max(40000).optional().default(""),
   author: z.string().trim().max(120).optional().default("EQ14 Editorial Desk"),
@@ -216,6 +237,11 @@ const docsBaseFields = {
     .optional()
     .default("")
     .refine(isSafeMediaOrHttpUrl, "Cover image must be a valid URL or Drive media path."),
+  coverPosition: z
+    .enum(["top-banner", "hero-wide", "left-split", "right-split", "compact-inline", "none"])
+    .optional()
+    .default("top-banner"),
+  galleryImages: z.array(docsGalleryImageSchema).max(24).optional().default([]),
   publishedDate: z.string().trim().max(32).optional().default(""),
   featured: z.boolean().default(false),
   showInUpdates: z.boolean().default(true),
@@ -223,12 +249,24 @@ const docsBaseFields = {
 };
 
 const createDocsSchema = z.object(docsBaseFields).superRefine((val, ctx) => {
+  if (val.category !== "Update" && val.title.trim().length < 2) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["title"],
+      message: "Title must be at least 2 characters.",
+    });
+  }
   if (val.category === "Update") {
-    if (!val.coverImageUrl && val.summary.length < 4 && val.content.length < 10) {
+    if (
+      !val.coverImageUrl &&
+      val.galleryImages.length === 0 &&
+      val.summary.length < 4 &&
+      val.content.length < 10
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["coverImageUrl"],
-        message: "Please upload/provide an image or write an update description.",
+        message: "Please upload/provide at least one image or write an update description.",
       });
     }
     return;
@@ -310,7 +348,7 @@ router.post("/docs", requirePermission("docs:write"), async (req, res, next) => 
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
 
-    await createDocsItemRow({
+    const createdDoc = await createDocsItemRow({
       ...body,
       id,
       slug,
@@ -318,7 +356,7 @@ router.post("/docs", requirePermission("docs:write"), async (req, res, next) => 
       publishedDate: body.publishedDate || new Date().toISOString().slice(0, 10),
     });
     await appendAuditEntry(pool, actor, `Published ${body.category} doc`, body.title);
-    return res.status(201).json({ ok: true, id, slug });
+    return res.status(201).json({ ok: true, id, slug, doc: createdDoc });
   } catch (error) {
     return next(error);
   }
@@ -337,19 +375,24 @@ router.patch("/docs/:id", requirePermission("docs:write"), async (req, res, next
       patch.slug = toSlug(body.slug || body.title || existing?.title || id, id);
     }
 
-    await updateDocsItemRow(id, patch);
+    const updatedDoc = await updateDocsItemRow(id, patch);
 
     if (
       body.coverImageUrl !== undefined &&
       existing?.coverImageUrl &&
       existing.coverImageUrl !== body.coverImageUrl
     ) {
-      const oldFileId = driveFileIdFromAvatarUrl(existing.coverImageUrl);
-      if (oldFileId) await deleteDriveFile(oldFileId);
+      const stillInGallery = (updatedDoc?.galleryImages || []).some(
+        (g) => g.url === existing.coverImageUrl
+      );
+      if (!stillInGallery) {
+        const oldFileId = driveFileIdFromAvatarUrl(existing.coverImageUrl);
+        if (oldFileId) await deleteDriveFile(oldFileId);
+      }
     }
 
     await appendAuditEntry(pool, actor, `Updated doc ${id}`, body.title ?? existing?.title ?? id);
-    return res.json({ ok: true });
+    return res.json({ ok: true, doc: updatedDoc });
   } catch (error) {
     return next(error);
   }
@@ -362,8 +405,16 @@ router.delete("/docs/:id", requirePermission("docs:write"), async (req, res, nex
     const actor = req.adminUser?.email || "Admin Desk";
     const existing = await findDocsItemById(id);
     await deleteDocsItemRow(id);
-    const oldFileId = driveFileIdFromAvatarUrl(existing?.coverImageUrl);
-    if (oldFileId) await deleteDriveFile(oldFileId);
+    const driveIds = new Set();
+    const coverId = driveFileIdFromAvatarUrl(existing?.coverImageUrl);
+    if (coverId) driveIds.add(coverId);
+    for (const img of existing?.galleryImages || []) {
+      const gId = driveFileIdFromAvatarUrl(img?.url);
+      if (gId) driveIds.add(gId);
+    }
+    for (const fid of driveIds) {
+      await deleteDriveFile(fid);
+    }
     await appendAuditEntry(pool, actor, `Deleted doc ${id}`, existing?.title ?? id);
     return res.json({ ok: true });
   } catch (error) {
@@ -1079,7 +1130,13 @@ const seoConfigSchema = z.object({
   }),
   gscConfig: z.object({
     connected: z.boolean().default(false),
-    siteUrl: z.string().trim().min(4).max(255).default("https://equation14.com/"),
+    siteUrl: z.string().trim().min(4).max(255).default("https://www.equation14.com/"),
+    lastSyncedAt: z.string().max(64).default(""),
+  }).optional(),
+  ga4Config: z.object({
+    connected: z.boolean().default(false),
+    propertyId: z.string().trim().max(40).default(""),
+    measurementId: z.string().trim().max(32).default("G-3V20G0TXMF"),
     lastSyncedAt: z.string().max(64).default(""),
   }).optional(),
 });
@@ -1220,20 +1277,55 @@ router.post("/seo/import-gsc", requirePermission("seo:write"), async (req, res, 
 });
 
 const gscSyncSchema = z.object({
-  siteUrl: z.string().trim().url().default("https://equation14.com/"),
+  siteUrl: z
+    .string()
+    .trim()
+    .optional()
+    .transform((val) => val || (process.env.GSC_SITE_URL || "sc-domain:equation14.com").trim())
+    .refine(
+      (val) => /^https?:\/\//i.test(val) || /^sc-domain:/i.test(val),
+      "Enter a valid Search Console property URL (https://... or sc-domain:...)."
+    ),
   accessToken: z.string().trim().min(10).max(4000).optional(),
   days: z.number().int().min(1).max(90).default(28),
 });
 
+async function queryGscAnalytics(siteUrl, token, payload) {
+  const apiUrl = `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+    siteUrl
+  )}/searchAnalytics/query`;
+  return fetch(apiUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(12000),
+  });
+}
+
 router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, next) => {
   try {
     const body = gscSyncSchema.parse(req.body);
-    const token = body.accessToken || process.env.GSC_ACCESS_TOKEN || "";
+    let token = body.accessToken || process.env.GSC_ACCESS_TOKEN || "";
+    let usedServiceAccount = false;
+    let saError = "";
+    if (!token) {
+      try {
+        token = await getSearchConsoleAccessToken();
+        usedServiceAccount = Boolean(token);
+      } catch (err) {
+        saError = err instanceof Error ? err.message : String(err);
+        token = "";
+      }
+    }
     if (!token) {
       return res.status(400).json({
         ok: false,
         error:
-          "No Google Search Console OAuth access token provided. Paste a GSC OAuth token or use CSV import.",
+          (saError ? `${saError} — ` : "") +
+          "Paste a GSC OAuth token, add the Service Account email in GSC Users, or use Upload GSC CSV.",
       });
     }
 
@@ -1241,35 +1333,78 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
     const start = new Date();
     start.setDate(end.getDate() - body.days);
     const fmt = (d) => d.toISOString().slice(0, 10);
+    const startDate = fmt(start);
+    const endDate = fmt(end);
 
-    const apiUrl = `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
-      body.siteUrl
-    )}/searchAnalytics/query`;
-
-    const response = await fetch(apiUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        startDate: fmt(start),
-        endDate: fmt(end),
-        dimensions: ["query", "page"],
-        rowLimit: 250,
-      }),
-      signal: AbortSignal.timeout(12000),
+    let resolvedSiteUrl = body.siteUrl;
+    let queryResp = await queryGscAnalytics(resolvedSiteUrl, token, {
+      startDate,
+      endDate,
+      dimensions: ["query", "page"],
+      rowLimit: 250,
     });
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      return res.status(response.status).json({
+    // If configured URL lacks permission or is mismatched, auto-detect accessible property from GSC /sites
+    if (!queryResp.ok && (queryResp.status === 401 || queryResp.status === 403 || queryResp.status === 404)) {
+      try {
+        const sitesResp = await fetch("https://searchconsole.googleapis.com/webmasters/v3/sites", {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (sitesResp.ok) {
+          const sitesJson = await sitesResp.json();
+          const entries = Array.isArray(sitesJson?.siteEntry) ? sitesJson.siteEntry : [];
+          const accessible =
+            entries.find((e) => String(e.siteUrl || "").includes("equation14.com")) || entries[0];
+          if (accessible?.siteUrl && accessible.siteUrl !== resolvedSiteUrl) {
+            const retryResp = await queryGscAnalytics(accessible.siteUrl, token, {
+              startDate,
+              endDate,
+              dimensions: ["query", "page"],
+              rowLimit: 250,
+            });
+            if (retryResp.ok) {
+              resolvedSiteUrl = String(accessible.siteUrl);
+              queryResp = retryResp;
+            }
+          }
+        }
+      } catch {
+        // Keep original response error below
+      }
+    }
+
+    if (!queryResp.ok) {
+      const errText = await queryResp.text().catch(() => "");
+      const saHint =
+        usedServiceAccount && (queryResp.status === 401 || queryResp.status === 403)
+          ? ` Make sure Google Search Console API is enabled and Service Account (${getGoogleAuthMetadata().clientEmail || "configured service account"}) is added under GSC Settings -> Users and permissions.`
+          : "";
+      return res.status(queryResp.status).json({
         ok: false,
-        error: `Google Search Console API returned ${response.status}: ${errText.slice(0, 200)}`,
+        error: `Google Search Console API returned ${queryResp.status}: ${errText.slice(0, 200)}${saHint}`,
       });
     }
 
-    const gscJson = await response.json();
+    const [totalsResp, pagesResp, sitemapsResp] = await Promise.all([
+      queryGscAnalytics(resolvedSiteUrl, token, { startDate, endDate, dimensions: [] }).catch(
+        () => null
+      ),
+      queryGscAnalytics(resolvedSiteUrl, token, {
+        startDate,
+        endDate,
+        dimensions: ["page"],
+        rowLimit: 25,
+      }).catch(() => null),
+      fetch(
+        `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+          resolvedSiteUrl
+        )}/sitemaps`,
+        { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) }
+      ).catch(() => null),
+    ]);
+
+    const gscJson = await queryResp.json();
     const rawRows = Array.isArray(gscJson?.rows) ? gscJson.rows : [];
     const parsedRows = rawRows.map((row) => {
       const query = String(row.keys?.[0] || "").trim();
@@ -1290,21 +1425,225 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
       };
     });
 
+    const totalsJson = totalsResp?.ok ? await totalsResp.json().catch(() => null) : null;
+    const totalRow = Array.isArray(totalsJson?.rows) ? totalsJson.rows[0] : null;
+    const pagesJson = pagesResp?.ok ? await pagesResp.json().catch(() => null) : null;
+    const sitemapsJson = sitemapsResp?.ok ? await sitemapsResp.json().catch(() => null) : null;
+
+    const gscInsights = {
+      siteUrl: resolvedSiteUrl,
+      days: body.days,
+      fetchedAt: new Date().toISOString(),
+      totals: {
+        clicks: Number(totalRow?.clicks || 0),
+        impressions: Number(totalRow?.impressions || 0),
+        ctr: Number(((Number(totalRow?.ctr || 0)) * 100).toFixed(2)),
+        position: totalRow?.position ? Number(Number(totalRow.position).toFixed(1)) : null,
+      },
+      topPages: (Array.isArray(pagesJson?.rows) ? pagesJson.rows : []).map((r) => {
+        let pagePath;
+        try {
+          pagePath = new URL(String(r.keys?.[0] || "https://equation14.com/")).pathname || "/";
+        } catch {
+          pagePath = String(r.keys?.[0] || "/");
+        }
+        return {
+          pagePath,
+          clicks: Number(r.clicks || 0),
+          impressions: Number(r.impressions || 0),
+          ctr: Number(((Number(r.ctr || 0)) * 100).toFixed(2)),
+          position: r.position ? Number(Number(r.position).toFixed(1)) : null,
+        };
+      }),
+      sitemaps: (Array.isArray(sitemapsJson?.sitemap) ? sitemapsJson.sitemap : []).map((sm) => {
+        const contents = Array.isArray(sm.contents) ? sm.contents : [];
+        const submitted = contents.reduce((sum, c) => sum + Number(c.submitted || 0), 0);
+        const indexed = contents.reduce((sum, c) => sum + Number(c.indexed || 0), 0);
+        return {
+          path: String(sm.path || ""),
+          lastSubmitted: String(sm.lastSubmitted || ""),
+          lastDownloaded: String(sm.lastDownloaded || ""),
+          warnings: Number(sm.warnings || 0),
+          errors: Number(sm.errors || 0),
+          submitted,
+          indexed,
+        };
+      }),
+    };
+
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
     const importedCount = await upsertKeywordMetrics(pool, parsedRows, true);
+    await saveGscInsights(pool, gscInsights);
     const currentSeo = await getSeoConfig(pool);
     const reconciled = reconcileKeywordsWithMetrics(currentSeo, parsedRows);
     reconciled.gscConfig = {
       connected: true,
-      siteUrl: body.siteUrl,
-      lastSyncedAt: new Date().toISOString(),
+      siteUrl: resolvedSiteUrl,
+      lastSyncedAt: gscInsights.fetchedAt,
     };
     const savedSeo = await saveSeoConfig(pool, reconciled);
     const insights = await fetchSeoInsights(pool);
-    await appendAuditEntry(pool, actor, `Synced ${importedCount} GSC queries via API`, body.siteUrl);
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Synced GSC (${importedCount} queries, ${gscInsights.totals.impressions} impr)`,
+      resolvedSiteUrl
+    );
 
-    return res.json({ ok: true, importedCount, seoConfig: savedSeo, insights });
+    return res.json({ ok: true, importedCount, seoConfig: savedSeo, insights, gscInsights });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const ga4SyncSchema = z.object({
+  propertyId: z
+    .string()
+    .trim()
+    .transform((v) => v.replace(/^properties\//i, "").trim())
+    .refine((v) => /^\d{6,15}$/.test(v), "Enter a valid numeric GA4 Property ID (e.g. 471234567)."),
+  measurementId: z.string().trim().max(32).optional().default("G-3V20G0TXMF"),
+  accessToken: z.string().trim().min(10).max(4000).optional(),
+  days: z.number().int().min(1).max(90).default(28),
+});
+
+router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const body = ga4SyncSchema.parse(req.body);
+    let token = body.accessToken || process.env.GA4_ACCESS_TOKEN || "";
+    let usedServiceAccount = false;
+    let saError = "";
+    if (!token) {
+      try {
+        token = await getAnalyticsAccessToken();
+        usedServiceAccount = Boolean(token);
+      } catch (err) {
+        saError = err instanceof Error ? err.message : String(err);
+        token = "";
+      }
+    }
+    if (!token) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          (saError ? `${saError} — ` : "") +
+          "Paste a GA4 OAuth token (analytics.readonly) or add the Service Account email in GA4 Property Access Management.",
+      });
+    }
+
+    const startDate = `${body.days}daysAgo`;
+    const endDate = "today";
+    const apiUrl = `https://analyticsdata.googleapis.com/v1beta/properties/${body.propertyId}:batchRunReports`;
+
+    const response = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            dateRanges: [{ startDate, endDate }],
+            metrics: [
+              { name: "activeUsers" },
+              { name: "sessions" },
+              { name: "screenPageViews" },
+              { name: "averageSessionDuration" },
+              { name: "engagementRate" },
+            ],
+          },
+          {
+            dateRanges: [{ startDate, endDate }],
+            dimensions: [{ name: "pagePath" }],
+            metrics: [
+              { name: "screenPageViews" },
+              { name: "activeUsers" },
+              { name: "averageSessionDuration" },
+            ],
+            orderBys: [{ metric: { metricName: "screenPageViews" }, desc: true }],
+            limit: "10",
+          },
+          {
+            dateRanges: [{ startDate, endDate }],
+            dimensions: [{ name: "sessionDefaultChannelGroup" }],
+            metrics: [
+              { name: "sessions" },
+              { name: "activeUsers" },
+            ],
+            orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+            limit: "8",
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      const saHint =
+        usedServiceAccount && (response.status === 401 || response.status === 403)
+          ? ` Make sure Google Analytics Data API is enabled and Service Account (${getGoogleAuthMetadata().clientEmail || "configured service account"}) has Viewer access under GA4 Admin -> Property access management.`
+          : "";
+      return res.status(response.status).json({
+        ok: false,
+        error: `Google Analytics Data API returned ${response.status}: ${errText.slice(0, 200)}${saHint}`,
+      });
+    }
+
+    const gaJson = await response.json();
+    const reports = Array.isArray(gaJson?.reports) ? gaJson.reports : [];
+    const totalVals = reports[0]?.rows?.[0]?.metricValues || [];
+
+    const ga4Insights = {
+      propertyId: body.propertyId,
+      measurementId: body.measurementId || "G-3V20G0TXMF",
+      days: body.days,
+      fetchedAt: new Date().toISOString(),
+      totals: {
+        activeUsers: Math.round(Number(totalVals[0]?.value || 0)),
+        sessions: Math.round(Number(totalVals[1]?.value || 0)),
+        pageViews: Math.round(Number(totalVals[2]?.value || 0)),
+        avgSessionDurationSec: Math.round(Number(totalVals[3]?.value || 0)),
+        engagementRate: Number((Number(totalVals[4]?.value || 0) * 100).toFixed(1)),
+      },
+      topPages: (reports[1]?.rows || []).map((r) => ({
+        pagePath: String(r.dimensionValues?.[0]?.value || "/"),
+        pageViews: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+        activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+        avgDurationSec: Math.round(Number(r.metricValues?.[2]?.value || 0)),
+      })),
+      channels: (reports[2]?.rows || []).map((r) => ({
+        channel: String(r.dimensionValues?.[0]?.value || "Direct"),
+        sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+        activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+      })),
+    };
+
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    await saveGa4Insights(pool, ga4Insights);
+    const currentSeo = await getSeoConfig(pool);
+    const updatedSeo = {
+      ...currentSeo,
+      ga4Config: {
+        connected: true,
+        propertyId: body.propertyId,
+        measurementId: body.measurementId || "G-3V20G0TXMF",
+        lastSyncedAt: ga4Insights.fetchedAt,
+      },
+    };
+    const savedSeo = await saveSeoConfig(pool, updatedSeo);
+    const insights = await fetchSeoInsights(pool);
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Synced GA4 metrics (${ga4Insights.totals.pageViews} views / ${body.days}d)`,
+      `properties/${body.propertyId}`
+    );
+
+    return res.json({ ok: true, seoConfig: savedSeo, insights, ga4Insights });
   } catch (error) {
     return next(error);
   }
