@@ -188,12 +188,31 @@ export const TABLE_SCHEMAS = {
     "last_seen_at",
     "updated_at",
   ],
+  crm_leads: [
+    "id",
+    "full_name",
+    "company",
+    "phone",
+    "email",
+    "source",
+    "status",
+    "notes",
+    "note_history",
+    "created_by_id",
+    "created_by_name",
+    "created_by_email",
+    "updated_by_name",
+    "updated_by_email",
+    "created_at",
+    "updated_at",
+  ],
 };
 
 // Internal table keys stay stable for API compatibility; only the Google Sheet
 // tab name is user-facing and can be renamed independently.
 const SHEET_TAB_NAMES = {
   general_inquiries: "Contact Message",
+  crm_leads: "CRM Leads",
 };
 
 function sheetTab(tabName) {

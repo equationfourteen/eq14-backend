@@ -6,9 +6,11 @@ import {
   clearAllVisitorTelemetry,
   createAdminUserRow,
   createCatalogItemRow,
+  createCrmLeadRow,
   createDocsItemRow,
   deleteAdminUserRow,
   deleteCatalogItemRow,
+  deleteCrmLeadRow,
   deleteDocsItemRow,
   deleteSubmissionRow,
   deleteVisitorSessionById,
@@ -18,6 +20,7 @@ import {
   fetchSeoInsights,
   findAdminUserByEmail,
   findAdminUserById,
+  findCrmLeadById,
   findDocsItemById,
   getSeoConfig,
   getSiteBuilderConfig,
@@ -30,6 +33,7 @@ import {
   saveSiteContentSections,
   updateAdminUserRow,
   updateCatalogItemRow,
+  updateCrmLeadRow,
   updateDocsItemRow,
   updateSubmissionRow,
   upsertKeywordMetrics,
@@ -130,6 +134,133 @@ registerSubmissionResource(
   "applicant",
   "faculty:write"
 );
+
+// =========================================================================
+// EXTERNAL CRM LEADS (IAM-gated & activity-attributed)
+// =========================================================================
+
+const crmStatusEnum = z.enum([
+  "New",
+  "Contacted",
+  "Qualified",
+  "Proposal Sent",
+  "Converted",
+  "Lost",
+]);
+
+const createCrmLeadSchema = z.object({
+  fullName: z.string().trim().min(1, "Name is required.").max(160),
+  company: z.string().trim().max(180).optional().default(""),
+  phone: z.string().trim().max(40).optional().default(""),
+  email: z
+    .string()
+    .trim()
+    .max(254)
+    .optional()
+    .default("")
+    .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), "Enter a valid email address."),
+  source: z.string().trim().max(80).optional().default("External"),
+  status: crmStatusEnum.optional().default("New"),
+  notes: z.string().trim().max(4000).optional().default(""),
+});
+
+const patchCrmLeadSchema = z.object({
+  fullName: z.string().trim().min(1).max(160).optional(),
+  company: z.string().trim().max(180).optional(),
+  phone: z.string().trim().max(40).optional(),
+  email: z
+    .string()
+    .trim()
+    .max(254)
+    .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), "Enter a valid email address.")
+    .optional(),
+  source: z.string().trim().max(80).optional(),
+  status: crmStatusEnum.optional(),
+  notes: z.string().trim().max(4000).optional(),
+  appendNote: z.string().trim().min(1).max(4000).optional(),
+});
+
+router.get("/crm", requirePermission("crm:read"), async (req, res, next) => {
+  try {
+    const pool = await ensureDatabaseReady();
+    const data = await fetchAllAdminData(pool, req.adminUser);
+    return res.json({ ok: true, crmLeads: data.crmLeads || [] });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/crm", requirePermission("crm:write"), async (req, res, next) => {
+  try {
+    const body = createCrmLeadSchema.parse(req.body);
+    const id = `CRM-${Date.now().toString(36).toUpperCase()}-${crypto
+      .randomBytes(2)
+      .toString("hex")
+      .toUpperCase()}`;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const lead = await createCrmLeadRow({ id, ...body }, req.adminUser);
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Added CRM lead ${id}${body.notes ? ` (note: ${body.notes.slice(0, 60)})` : ""}`,
+      `${body.fullName}${body.company ? ` · ${body.company}` : ""}`
+    );
+    return res.status(201).json({ ok: true, id, lead });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.patch("/crm/:id", requirePermission("crm:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = patchCrmLeadSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const existing = await findCrmLeadById(id);
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: "CRM lead not found." });
+    }
+
+    const updated = await updateCrmLeadRow(id, body, req.adminUser);
+    const actionDesc = body.appendNote
+      ? `Added CRM note on ${id}: "${body.appendNote.slice(0, 60)}"`
+      : body.status && body.status !== existing.status
+        ? `Updated CRM lead ${id} status to ${body.status}`
+        : `Updated CRM lead ${id}`;
+    await appendAuditEntry(
+      pool,
+      actor,
+      actionDesc,
+      `${updated?.fullName || existing.fullName}${updated?.company ? ` · ${updated.company}` : ""}`
+    );
+    return res.json({ ok: true, lead: updated });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/crm/:id", requirePermission("crm:write"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const existing = await findCrmLeadById(id);
+    await deleteCrmLeadRow(id);
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Removed CRM lead ${id}`,
+      existing ? `${existing.fullName}${existing.company ? ` · ${existing.company}` : ""}` : id
+    );
+    return res.json({ ok: true });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 const catalogFields = {
   division: z.enum(["Corporate Training", "Corporate Canvas"]),

@@ -10,6 +10,8 @@ export const ALL_PERMISSIONS = [
   "events:write",
   "faculty:read",
   "faculty:write",
+  "crm:read",
+  "crm:write",
   "visitors:read",
   "visitors:write",
   "catalog:read",

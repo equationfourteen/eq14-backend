@@ -310,6 +310,168 @@ export async function deleteSubmissionRow(tabName, id) {
 }
 
 // =========================================================================
+// EXTERNAL CRM LEADS (IAM-attributed external outreach & notes)
+// =========================================================================
+
+function parseCrmNoteHistory(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function mapCrmLeadRow(row) {
+  return {
+    id: String(row.id),
+    fullName: String(row.full_name ?? ""),
+    company: String(row.company ?? ""),
+    phone: String(row.phone ?? ""),
+    email: String(row.email ?? ""),
+    source: String(row.source || "External"),
+    status: String(row.status || "New"),
+    notes: String(row.notes ?? ""),
+    noteHistory: parseCrmNoteHistory(row.note_history),
+    createdById: String(row.created_by_id ?? ""),
+    createdByName: String(row.created_by_name ?? ""),
+    createdByEmail: String(row.created_by_email ?? ""),
+    updatedByName: String(row.updated_by_name ?? ""),
+    updatedByEmail: String(row.updated_by_email ?? ""),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || row.created_at || new Date().toISOString()),
+  };
+}
+
+export async function findCrmLeadById(id) {
+  const row = getCachedRows("crm_leads").find((r) => String(r.id) === String(id));
+  return row ? mapCrmLeadRow(row) : null;
+}
+
+export async function createCrmLeadRow(item, actorUser = null) {
+  const now = new Date().toISOString();
+  const actorName = String(actorUser?.fullName || actorUser?.email || "Admin Desk");
+  const actorEmail = String(actorUser?.email || "admin@equation14.com");
+  const actorId = String(actorUser?.id || "");
+  const initialNote = String(item.notes || "").trim();
+  const history = [
+    {
+      id: `note-${Date.now().toString(36)}`,
+      authorName: actorName,
+      authorEmail: actorEmail,
+      action: "Created lead",
+      note: initialNote || `Added ${item.fullName} (${item.company || "External"})`,
+      createdAt: now,
+    },
+  ];
+  const rowObj = {
+    id: item.id,
+    full_name: item.fullName,
+    company: item.company || "",
+    phone: item.phone || "",
+    email: item.email || "",
+    source: item.source || "External",
+    status: item.status || "New",
+    notes: initialNote,
+    note_history: JSON.stringify(history),
+    created_by_id: actorId,
+    created_by_name: actorName,
+    created_by_email: actorEmail,
+    updated_by_name: actorName,
+    updated_by_email: actorEmail,
+    created_at: now,
+    updated_at: now,
+  };
+  await insertTabRow("crm_leads", rowObj);
+  return mapCrmLeadRow(rowObj);
+}
+
+export async function updateCrmLeadRow(id, patch, actorUser = null) {
+  const existing = await findCrmLeadById(id);
+  if (!existing) return null;
+
+  const now = new Date().toISOString();
+  const actorName = String(actorUser?.fullName || actorUser?.email || "Admin Desk");
+  const actorEmail = String(actorUser?.email || "admin@equation14.com");
+  const dbPatch = {
+    updated_at: now,
+    updated_by_name: actorName,
+    updated_by_email: actorEmail,
+  };
+
+  const changeParts = [];
+  if (patch.fullName !== undefined && patch.fullName !== existing.fullName) {
+    dbPatch.full_name = patch.fullName;
+    changeParts.push("name");
+  }
+  if (patch.company !== undefined && patch.company !== existing.company) {
+    dbPatch.company = patch.company;
+    changeParts.push("company");
+  }
+  if (patch.phone !== undefined && patch.phone !== existing.phone) {
+    dbPatch.phone = patch.phone;
+    changeParts.push("number");
+  }
+  if (patch.email !== undefined && patch.email !== existing.email) {
+    dbPatch.email = patch.email;
+    changeParts.push("email");
+  }
+  if (patch.source !== undefined && patch.source !== existing.source) {
+    dbPatch.source = patch.source;
+    changeParts.push(`source (${patch.source})`);
+  }
+  if (patch.status !== undefined && patch.status !== existing.status) {
+    dbPatch.status = patch.status;
+    changeParts.push(`status → ${patch.status}`);
+  }
+
+  const nextHistory = [...(existing.noteHistory || [])];
+  const appendNoteText = typeof patch.appendNote === "string" ? patch.appendNote.trim() : "";
+  const directNotesText = typeof patch.notes === "string" ? patch.notes.trim() : undefined;
+
+  if (appendNoteText) {
+    dbPatch.notes = appendNoteText;
+    nextHistory.unshift({
+      id: `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      authorName: actorName,
+      authorEmail: actorEmail,
+      action: changeParts.length > 0 ? `Note + ${changeParts.join(", ")}` : "Added note",
+      note: appendNoteText,
+      createdAt: now,
+    });
+  } else if (directNotesText !== undefined && directNotesText !== existing.notes) {
+    dbPatch.notes = directNotesText;
+    nextHistory.unshift({
+      id: `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      authorName: actorName,
+      authorEmail: actorEmail,
+      action: changeParts.length > 0 ? `Edited notes & ${changeParts.join(", ")}` : "Updated note",
+      note: directNotesText,
+      createdAt: now,
+    });
+  } else if (changeParts.length > 0) {
+    nextHistory.unshift({
+      id: `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      authorName: actorName,
+      authorEmail: actorEmail,
+      action: `Updated ${changeParts.join(", ")}`,
+      note: "",
+      createdAt: now,
+    });
+  }
+
+  dbPatch.note_history = JSON.stringify(nextHistory.slice(0, 60));
+  await updateTabRowByKey("crm_leads", "id", id, dbPatch);
+  return findCrmLeadById(id);
+}
+
+export async function deleteCrmLeadRow(id) {
+  return deleteSingleTabRowByKey("crm_leads", "id", id);
+}
+
+// =========================================================================
 // CATALOG & SITE CONTENT & SETTINGS
 // =========================================================================
 
@@ -1191,6 +1353,9 @@ export async function fetchAllAdminData(_store, currentUser = null) {
   const facultyRows = canRead("faculty:read")
     ? sortByCreatedDesc(getCachedRows("resource_applications"))
     : [];
+  const crmRows = canRead("crm:read")
+    ? sortByCreatedDesc(getCachedRows("crm_leads"))
+    : [];
   const catalogRows = canRead("catalog:read") ? [...getCachedRows("catalog_items")] : [];
   const docsRows = canRead("docs:read") ? sortDocsRows(getCachedRows("docs_items")) : [];
   const contentRows =
@@ -1318,6 +1483,7 @@ export async function fetchAllAdminData(_store, currentUser = null) {
       status: String(r.status),
     })),
     docs: docsRows.map(mapDocsRow),
+    crmLeads: crmRows.map(mapCrmLeadRow),
     siteContent: parseSiteContentRows(contentRows),
     siteBuilder: canRead("content:read") ? parseSiteBuilderRow(contentRows) : {},
     seoConfig: canRead("seo:read") ? parseSeoConfigRow(contentRows) : DEFAULT_SEO_CONFIG,
