@@ -302,6 +302,40 @@ router.patch("/crm/:id", requirePermission("crm:write"), async (req, res, next) 
   }
 });
 
+const patchCrmCallActionSchema = z.object({
+  callStatus: crmCallStatusEnum,
+  status: crmStatusEnum.optional(),
+  appendNote: z.string().trim().min(1).max(4000).optional(),
+});
+
+router.patch("/crm/:id/call", requirePermission("crm:read"), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = patchCrmCallActionSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const existing = await findCrmLeadById(id);
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: "CRM lead not found." });
+    }
+
+    const updated = await updateCrmLeadRow(id, body, req.adminUser);
+    const actionDesc = body.appendNote
+      ? `Logged CRM call (${body.callStatus}) + note on ${id}`
+      : `Logged CRM call outcome on ${id}: ${body.callStatus}`;
+    await appendAuditEntry(
+      pool,
+      actor,
+      actionDesc,
+      `${updated?.fullName || existing.fullName}${updated?.company ? ` · ${updated.company}` : ""}`
+    );
+    return res.json({ ok: true, lead: updated });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.delete("/crm/:id", requirePermission("crm:write"), async (req, res, next) => {
   try {
     const { id } = req.params;
