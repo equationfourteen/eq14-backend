@@ -446,7 +446,10 @@ router.delete("/crm/:id", requirePermission("crm:write"), async (req, res, next)
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
     const existing = await findCrmLeadById(id);
-    if (existing && !canUserAccessCrmLead(existing, req.adminUser)) {
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: "CRM lead not found." });
+    }
+    if (!canUserAccessCrmLead(existing, req.adminUser)) {
       return res.status(403).json({
         ok: false,
         error: "Access denied: this lead is assigned to another IAM team member.",

@@ -82,7 +82,8 @@ app.use((req, res, next) => {
     req.path === "/api/admin/storage/upload" ||
     req.path === "/api/admin/profile/avatar" ||
     req.path === "/api/admin/site-builder/media" ||
-    req.path === "/api/admin/docs/media"
+    req.path === "/api/admin/docs/media" ||
+    req.path === "/api/admin/crm/import"
   ) {
     return next();
   }
