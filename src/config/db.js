@@ -1467,7 +1467,7 @@ export async function fetchAllAdminData(_store, currentUser = null) {
     canRead("content:read") || canRead("seo:read") ? getCachedRows("site_content") : [];
   const settingsRow = getCachedRows("admin_settings")[0] || null;
   const auditRows =
-    canRead("overview:view") || canRead("iam:manage")
+    canRead("iam:manage")
       ? [...getCachedRows("audit_log")].reverse().slice(0, 40)
       : [];
   const visitorRows = canRead("visitors:read")
