@@ -343,9 +343,26 @@ export function mapCrmLeadRow(row) {
     createdByEmail: String(row.created_by_email ?? ""),
     updatedByName: String(row.updated_by_name ?? ""),
     updatedByEmail: String(row.updated_by_email ?? ""),
+    assignedToId: String(row.assigned_to_id ?? ""),
+    assignedToName: String(row.assigned_to_name ?? ""),
+    assignedToEmail: String(row.assigned_to_email ?? ""),
     createdAt: String(row.created_at || new Date().toISOString()),
     updatedAt: String(row.updated_at || row.created_at || new Date().toISOString()),
   };
+}
+
+export function canUserAccessCrmLead(leadOrRow, user) {
+  if (!user) return true;
+  if (user.isRoot || user.roleName === "super_admin" || hasUserPermission(user, "iam:manage")) {
+    return true;
+  }
+  const assignedEmail = String(
+    leadOrRow?.assignedToEmail ?? leadOrRow?.assigned_to_email ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  if (!assignedEmail) return true;
+  return assignedEmail === String(user.email || "").trim().toLowerCase();
 }
 
 export async function findCrmLeadById(id) {
@@ -386,6 +403,9 @@ function buildCrmLeadRowObject(item, actorUser = null, { now = new Date().toISOS
     created_at: now,
     updated_at: now,
     call_status: item.callStatus || "Not Called",
+    assigned_to_id: String(item.assignedToId || ""),
+    assigned_to_name: String(item.assignedToName || ""),
+    assigned_to_email: String(item.assignedToEmail || ""),
   };
 }
 
@@ -497,6 +517,16 @@ export async function updateCrmLeadRow(id, patch, actorUser = null) {
     dbPatch.call_status = patch.callStatus;
     changeParts.push(`call → ${patch.callStatus}`);
   }
+  if (patch.assignedToEmail !== undefined && patch.assignedToEmail !== existing.assignedToEmail) {
+    dbPatch.assigned_to_id = String(patch.assignedToId || "");
+    dbPatch.assigned_to_name = String(patch.assignedToName || "");
+    dbPatch.assigned_to_email = String(patch.assignedToEmail || "");
+    changeParts.push(
+      patch.assignedToName || patch.assignedToEmail
+        ? `assigned → ${patch.assignedToName || patch.assignedToEmail}`
+        : "unassigned"
+    );
+  }
 
   const nextHistory = [...(existing.noteHistory || [])];
   const appendNoteText = typeof patch.appendNote === "string" ? patch.appendNote.trim() : "";
@@ -540,6 +570,55 @@ export async function updateCrmLeadRow(id, patch, actorUser = null) {
 
 export async function deleteCrmLeadRow(id) {
   return deleteSingleTabRowByKey("crm_leads", "id", id);
+}
+
+export async function assignCrmLeadsBulk(leadIds, targetUser = null, actorUser = null) {
+  const idSet = new Set((leadIds || []).map((id) => String(id)));
+  if (idSet.size === 0) return { updatedCount: 0 };
+
+  const now = new Date().toISOString();
+  const actorName = String(actorUser?.fullName || actorUser?.email || "Admin Desk");
+  const actorEmail = String(actorUser?.email || "admin@equation14.com");
+  const assigneeId = String(targetUser?.id || "");
+  const assigneeName = String(targetUser?.fullName || targetUser?.email || "");
+  const assigneeEmail = String(targetUser?.email || "");
+  const actionLabel = assigneeEmail ? `Assigned to ${assigneeName}` : "Unassigned lead";
+
+  const rows = [...getCachedRows("crm_leads")];
+  let updatedCount = 0;
+
+  const nextRows = rows.map((row) => {
+    if (!idSet.has(String(row.id))) return row;
+    updatedCount += 1;
+    const prevHistory = parseCrmNoteHistory(row.note_history);
+    const nextHistory = [
+      {
+        id: `note-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`,
+        authorName: actorName,
+        authorEmail: actorEmail,
+        action: actionLabel,
+        note: "",
+        createdAt: now,
+      },
+      ...prevHistory,
+    ].slice(0, 60);
+
+    return {
+      ...row,
+      assigned_to_id: assigneeId,
+      assigned_to_name: assigneeName,
+      assigned_to_email: assigneeEmail,
+      updated_by_name: actorName,
+      updated_by_email: actorEmail,
+      updated_at: now,
+      note_history: JSON.stringify(nextHistory),
+    };
+  });
+
+  if (updatedCount > 0) {
+    await replaceAllTabRows("crm_leads", nextRows);
+  }
+  return { updatedCount };
 }
 
 // =========================================================================
@@ -1459,7 +1538,9 @@ export async function fetchAllAdminData(_store, currentUser = null) {
     ? sortByCreatedDesc(getCachedRows("resource_applications"))
     : [];
   const crmRows = canRead("crm:read")
-    ? sortByCreatedDesc(getCachedRows("crm_leads"))
+    ? sortByCreatedDesc(getCachedRows("crm_leads")).filter((r) =>
+        canUserAccessCrmLead(r, currentUser)
+      )
     : [];
   const catalogRows = canRead("catalog:read") ? [...getCachedRows("catalog_items")] : [];
   const docsRows = canRead("docs:read") ? sortDocsRows(getCachedRows("docs_items")) : [];

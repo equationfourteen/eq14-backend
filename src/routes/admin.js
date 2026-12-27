@@ -3,6 +3,8 @@ import express, { Router } from "express";
 import { z } from "zod";
 import {
   appendAuditEntry,
+  assignCrmLeadsBulk,
+  canUserAccessCrmLead,
   clearAllVisitorTelemetry,
   createAdminUserRow,
   createCatalogItemRow,
@@ -45,7 +47,7 @@ import {
   getSearchConsoleAccessToken,
 } from "../config/googleAuth.js";
 import { deleteDriveFile, inspectDriveStorage, uploadFileToDrive } from "../config/googleDrive.js";
-import { hashPassword, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
+import { hashPassword, hasUserPermission, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
 import { requireAdmin, requirePermission } from "../middleware/auth.js";
 
 const router = Router();
@@ -173,6 +175,7 @@ const createCrmLeadSchema = z.object({
   source: z.string().trim().max(80).optional().default("External"),
   status: crmStatusEnum.optional().default("New"),
   callStatus: crmCallStatusEnum.optional().default("Not Called"),
+  assignedToUserId: z.string().trim().max(80).optional().default(""),
   notes: z.string().trim().max(4000).optional().default(""),
 });
 
@@ -189,9 +192,38 @@ const patchCrmLeadSchema = z.object({
   source: z.string().trim().max(80).optional(),
   status: crmStatusEnum.optional(),
   callStatus: crmCallStatusEnum.optional(),
+  assignedToUserId: z.string().trim().max(80).optional(),
   notes: z.string().trim().max(4000).optional(),
   appendNote: z.string().trim().min(1).max(4000).optional(),
 });
+
+async function resolveCrmAssignee(pool, requester, assignedToUserId) {
+  const cleanId = String(assignedToUserId || "").trim();
+  const canAssignOthers =
+    requester?.isRoot ||
+    requester?.roleName === "super_admin" ||
+    hasUserPermission(requester, "iam:manage");
+
+  if (!cleanId) {
+    return { assignedToId: "", assignedToName: "", assignedToEmail: "" };
+  }
+  if (!canAssignOthers && cleanId !== String(requester?.id || "")) {
+    const err = new Error("Only Super Admin can assign leads to other IAM users.");
+    err.status = 403;
+    throw err;
+  }
+  const targetUser = await findAdminUserById(pool, cleanId);
+  if (!targetUser) {
+    const err = new Error("Selected assignee IAM user was not found.");
+    err.status = 404;
+    throw err;
+  }
+  return {
+    assignedToId: targetUser.id,
+    assignedToName: targetUser.fullName || targetUser.email,
+    assignedToEmail: targetUser.email,
+  };
+}
 
 router.get("/crm", requirePermission("crm:read"), async (req, res, next) => {
   try {
@@ -206,6 +238,7 @@ router.get("/crm", requirePermission("crm:read"), async (req, res, next) => {
 const bulkCrmImportSchema = z.object({
   rows: z.array(createCrmLeadSchema).min(1, "Select at least 1 lead row to import.").max(1000, "Import at most 1,000 leads per batch."),
   skipDuplicateEmails: z.boolean().optional().default(true),
+  assignedToUserId: z.string().trim().max(80).optional().default(""),
   fileName: z.string().trim().max(160).optional().default(""),
 });
 
@@ -218,8 +251,16 @@ router.post(
       const body = bulkCrmImportSchema.parse(req.body);
       const pool = await ensureDatabaseReady();
       const actor = req.adminUser?.email || "Admin Desk";
+      const assignee = body.assignedToUserId
+        ? await resolveCrmAssignee(pool, req.adminUser, body.assignedToUserId)
+        : { assignedToId: "", assignedToName: "", assignedToEmail: "" };
 
-      const { created, skipped } = await createCrmLeadsBulk(body.rows, req.adminUser, {
+      const enrichedRows = body.rows.map((r) => ({
+        ...r,
+        ...(assignee.assignedToEmail ? assignee : {}),
+      }));
+
+      const { created, skipped } = await createCrmLeadsBulk(enrichedRows, req.adminUser, {
         skipDuplicateEmails: body.skipDuplicateEmails,
         fileName: body.fileName,
       });
@@ -229,6 +270,8 @@ router.post(
         pool,
         actor,
         `Bulk imported ${created.length} CRM lead${created.length === 1 ? "" : "s"}${
+          assignee.assignedToEmail ? ` (assigned to ${assignee.assignedToEmail})` : ""
+        }${
           skipped.length > 0 ? ` (${skipped.length} duplicate${skipped.length === 1 ? "" : "s"} skipped)` : ""
         }`,
         fileLabel
@@ -247,6 +290,47 @@ router.post(
   }
 );
 
+const bulkAssignCrmSchema = z.object({
+  leadIds: z.array(z.string().trim().min(1).max(80)).min(1, "Select at least 1 lead.").max(1000),
+  assignedToUserId: z.string().trim().max(80).default(""),
+});
+
+router.post("/crm/assign", requirePermission("iam:manage"), async (req, res, next) => {
+  try {
+    const body = bulkAssignCrmSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Main Administrator";
+
+    let targetUser = null;
+    if (body.assignedToUserId) {
+      targetUser = await findAdminUserById(pool, body.assignedToUserId);
+      if (!targetUser) {
+        return res.status(404).json({ ok: false, error: "Target IAM user not found." });
+      }
+    }
+
+    const { updatedCount } = await assignCrmLeadsBulk(body.leadIds, targetUser, req.adminUser);
+    await appendAuditEntry(
+      pool,
+      actor,
+      targetUser
+        ? `Assigned ${updatedCount} CRM lead${updatedCount === 1 ? "" : "s"} to ${targetUser.email}`
+        : `Unassigned ${updatedCount} CRM lead${updatedCount === 1 ? "" : "s"}`,
+      targetUser ? targetUser.fullName : "Shared Pool"
+    );
+
+    return res.json({
+      ok: true,
+      updatedCount,
+      assignedToId: targetUser?.id || "",
+      assignedToName: targetUser?.fullName || "",
+      assignedToEmail: targetUser?.email || "",
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.post("/crm", requirePermission("crm:write"), async (req, res, next) => {
   try {
     const body = createCrmLeadSchema.parse(req.body);
@@ -256,8 +340,11 @@ router.post("/crm", requirePermission("crm:write"), async (req, res, next) => {
       .toUpperCase()}`;
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
+    const assignee = body.assignedToUserId
+      ? await resolveCrmAssignee(pool, req.adminUser, body.assignedToUserId)
+      : { assignedToId: "", assignedToName: "", assignedToEmail: "" };
 
-    const lead = await createCrmLeadRow({ id, ...body }, req.adminUser);
+    const lead = await createCrmLeadRow({ id, ...body, ...assignee }, req.adminUser);
     await appendAuditEntry(
       pool,
       actor,
@@ -281,8 +368,19 @@ router.patch("/crm/:id", requirePermission("crm:write"), async (req, res, next) 
     if (!existing) {
       return res.status(404).json({ ok: false, error: "CRM lead not found." });
     }
+    if (!canUserAccessCrmLead(existing, req.adminUser)) {
+      return res.status(403).json({
+        ok: false,
+        error: "Access denied: this lead is assigned to another IAM team member.",
+      });
+    }
 
-    const updated = await updateCrmLeadRow(id, body, req.adminUser);
+    const assigneePatch =
+      body.assignedToUserId !== undefined
+        ? await resolveCrmAssignee(pool, req.adminUser, body.assignedToUserId)
+        : {};
+
+    const updated = await updateCrmLeadRow(id, { ...body, ...assigneePatch }, req.adminUser);
     const actionDesc = body.appendNote
       ? `Added CRM note on ${id}: "${body.appendNote.slice(0, 60)}"`
       : body.callStatus && body.callStatus !== existing.callStatus
@@ -319,6 +417,12 @@ router.patch("/crm/:id/call", requirePermission("crm:read"), async (req, res, ne
     if (!existing) {
       return res.status(404).json({ ok: false, error: "CRM lead not found." });
     }
+    if (!canUserAccessCrmLead(existing, req.adminUser)) {
+      return res.status(403).json({
+        ok: false,
+        error: "Access denied: this lead is assigned to another IAM team member.",
+      });
+    }
 
     const updated = await updateCrmLeadRow(id, body, req.adminUser);
     const actionDesc = body.appendNote
@@ -342,6 +446,12 @@ router.delete("/crm/:id", requirePermission("crm:write"), async (req, res, next)
     const pool = await ensureDatabaseReady();
     const actor = req.adminUser?.email || "Admin Desk";
     const existing = await findCrmLeadById(id);
+    if (existing && !canUserAccessCrmLead(existing, req.adminUser)) {
+      return res.status(403).json({
+        ok: false,
+        error: "Access denied: this lead is assigned to another IAM team member.",
+      });
+    }
     await deleteCrmLeadRow(id);
     await appendAuditEntry(
       pool,

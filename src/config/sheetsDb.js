@@ -206,6 +206,9 @@ export const TABLE_SCHEMAS = {
     "created_at",
     "updated_at",
     "call_status",
+    "assigned_to_id",
+    "assigned_to_name",
+    "assigned_to_email",
   ],
 };
 
