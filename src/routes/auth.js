@@ -2,6 +2,7 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { authenticateAdminUser, requireAdmin, signAdminToken } from "../middleware/auth.js";
+import { appendAuditEntry, ensureDatabaseReady } from "../config/db.js";
 
 const router = Router();
 
@@ -185,6 +186,16 @@ router.post("/login", ipLoginLimiter, async (req, res, next) => {
 
     accountFailedAttempts.delete(emailKey);
     const token = signAdminToken(result.user);
+    void ensureDatabaseReady()
+      .then((pool) =>
+        appendAuditEntry(
+          pool,
+          result.user.email,
+          "Signed in to Admin Console",
+          result.user.fullName || result.user.email
+        )
+      )
+      .catch(() => {});
     return res.json({
       ok: true,
       token,

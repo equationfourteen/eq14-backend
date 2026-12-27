@@ -1549,7 +1549,7 @@ export async function fetchAllAdminData(_store, currentUser = null) {
   const settingsRow = getCachedRows("admin_settings")[0] || null;
   const auditRows =
     canRead("iam:manage")
-      ? [...getCachedRows("audit_log")].reverse().slice(0, 40)
+      ? [...getCachedRows("audit_log")].reverse().slice(0, 400)
       : [];
   const visitorRows = canRead("visitors:read")
     ? [...getCachedRows("visitor_sessions")]
@@ -1810,6 +1810,81 @@ export async function fetchPublicData() {
           maintenanceBanner: DEFAULT_SETTINGS.maintenanceBanner,
           maintenanceMessage: DEFAULT_SETTINGS.maintenanceMessage,
         },
+  };
+}
+
+export async function getIamUserActivitySummary(userId) {
+  const pool = await ensureDatabaseReady(false);
+  const user = await findAdminUserById(pool, userId);
+  if (!user) return null;
+
+  const aliases = [user.email, user.fullName, user.id];
+  if (user.isRoot) aliases.push("Main Administrator", "Admin Desk");
+  const needles = aliases.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
+
+  const auditEntries = [...getCachedRows("audit_log")]
+    .reverse()
+    .filter((entry) => {
+      const actor = String(entry.actor || "").trim().toLowerCase();
+      return needles.some((needle) => actor.includes(needle));
+    })
+    .slice(0, 100)
+    .map((r) => ({
+      id: String(r.id),
+      timestamp: String(r.timestamp || new Date().toISOString()),
+      actor: String(r.actor),
+      action: String(r.action),
+      target: String(r.target),
+    }));
+
+  const userEmailLower = String(user.email || "").trim().toLowerCase();
+  const crmLeads = getCachedRows("crm_leads").map(mapCrmLeadRow);
+  const assignedCount = crmLeads.filter(
+    (l) => String(l.assignedToEmail || "").trim().toLowerCase() === userEmailLower
+  ).length;
+  const createdCount = crmLeads.filter(
+    (l) => String(l.createdByEmail || "").trim().toLowerCase() === userEmailLower
+  ).length;
+  const updatedCount = crmLeads.filter(
+    (l) => String(l.updatedByEmail || "").trim().toLowerCase() === userEmailLower
+  ).length;
+
+  const crmActions = [];
+  for (const lead of crmLeads) {
+    for (const h of lead.noteHistory || []) {
+      const authorEmail = String(h.authorEmail || "").trim().toLowerCase();
+      if (needles.some((needle) => authorEmail.includes(needle))) {
+        crmActions.push({
+          id: `${lead.id}:${h.id}`,
+          leadId: lead.id,
+          leadName: lead.fullName,
+          company: lead.company,
+          callStatus: lead.callStatus || "Not Called",
+          action: h.action || "CRM Update",
+          note: h.note || "",
+          createdAt: h.createdAt || lead.updatedAt || lead.createdAt,
+        });
+      }
+    }
+  }
+  crmActions.sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+
+  const callsLoggedCount = crmActions.filter((a) =>
+    String(a.action || "").toLowerCase().includes("call")
+  ).length;
+  const notesCount = crmActions.filter((a) => String(a.note || "").trim().length > 0).length;
+
+  return {
+    user,
+    auditEntries,
+    crmSummary: {
+      assignedCount,
+      createdCount,
+      updatedCount,
+      callsLoggedCount,
+      notesCount,
+    },
+    crmActions: crmActions.slice(0, 60),
   };
 }
 

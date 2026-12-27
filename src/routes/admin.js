@@ -25,6 +25,7 @@ import {
   findAdminUserById,
   findCrmLeadById,
   findDocsItemById,
+  getIamUserActivitySummary,
   getSeoConfig,
   getSiteBuilderConfig,
   listAdminUsers,
@@ -1145,6 +1146,18 @@ router.get("/users", requirePermission("iam:manage"), async (_req, res, next) =>
     const pool = await ensureDatabaseReady();
     const users = await listAdminUsers(pool);
     return res.json({ ok: true, users });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get("/users/:id/activity", requirePermission("iam:manage"), async (req, res, next) => {
+  try {
+    const summary = await getIamUserActivitySummary(req.params.id);
+    if (!summary) {
+      return res.status(404).json({ ok: false, error: "IAM user not found." });
+    }
+    return res.json({ ok: true, ...summary });
   } catch (error) {
     return next(error);
   }
