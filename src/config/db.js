@@ -1355,23 +1355,57 @@ export function parseAdminUserRow(row, includeSecrets = false) {
   return base;
 }
 
+function pickPreferredAdminRow(a, b) {
+  const score = (row) => {
+    let s = 0;
+    if (boolFlag(row.is_root)) s += 1000;
+    if (String(row.last_login_at || "").trim()) s += 50;
+    if (String(row.last_seen_at || "").trim()) s += 20;
+    if (String(row.role_name || "") === "custom") s += 10;
+    s += String(row.permissions || "").length * 0.001;
+    return s;
+  };
+  return score(b) >= score(a) ? b : a;
+}
+
+export function getDeduplicatedAdminUserRows() {
+  const byId = new Map();
+  for (const row of getCachedRows("admin_users")) {
+    const id = String(row.id || "").trim();
+    if (!id) continue;
+    const prev = byId.get(id);
+    byId.set(id, prev ? pickPreferredAdminRow(prev, row) : row);
+  }
+  return [...byId.values()];
+}
+
 export async function findAdminUserByEmail(_store, email) {
   const norm = String(email || "").trim().toLowerCase();
-  const row = getCachedRows("admin_users").find(
+  const row = getDeduplicatedAdminUserRows().find(
     (u) => String(u.email || "").trim().toLowerCase() === norm
   );
   return parseAdminUserRow(row, true);
 }
 
 export async function findAdminUserById(_store, id) {
-  const row = getCachedRows("admin_users").find((u) => String(u.id) === String(id));
+  const row = getDeduplicatedAdminUserRows().find((u) => String(u.id) === String(id));
   return parseAdminUserRow(row, false);
 }
 
 export async function listAdminUsers() {
-  return [...getCachedRows("admin_users")]
+  return getDeduplicatedAdminUserRows()
     .sort((a, b) => Number(boolFlag(b.is_root)) - Number(boolFlag(a.is_root)))
     .map((r) => parseAdminUserRow(r, false));
+}
+
+export async function scrubDuplicateAdminUsersInSheet() {
+  const raw = getCachedRows("admin_users");
+  const deduped = getDeduplicatedAdminUserRows();
+  if (deduped.length < raw.length) {
+    await replaceAllTabRows("admin_users", deduped);
+    return raw.length - deduped.length;
+  }
+  return 0;
 }
 
 export async function createAdminUserRow(userRow) {

@@ -1006,7 +1006,10 @@ router.post("/users", requirePermission("iam:manage"), async (req, res, next) =>
         ? normalizePermissions(body.permissions)
         : resolveRolePermissions(body.roleName, body.permissions);
 
-    const id = `USR-${Date.now().toString().slice(-5)}`;
+    const id = `USR-${Date.now().toString(36).toUpperCase()}-${crypto
+      .randomBytes(2)
+      .toString("hex")
+      .toUpperCase()}`;
     const passwordHash = hashPassword(body.passcode);
 
     await createAdminUserRow({

@@ -470,6 +470,45 @@ async function updateSingleRowInSheet(tabName, oneBasedSheetRow, rowObj) {
   }
 }
 
+async function updateSingleRowByKeyInSheet(tabName, keyCol, keyVal, rowObj) {
+  const cols = TABLE_SCHEMAS[tabName];
+  const keyColIdx = cols.indexOf(keyCol);
+  if (keyColIdx < 0) {
+    throw new Error(`Unknown key column "${keyCol}" for table "${tabName}".`);
+  }
+  const spreadsheetId = getGoogleSpreadsheetId();
+  const sheetName = sheetTab(tabName);
+  const colLetter = colIndexToLetter(keyColIdx);
+  const keyRange = `${sheetName}!${colLetter}:${colLetter}`;
+  const readRes = await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(keyRange)}`
+  );
+  if (!readRes.ok) {
+    const errText = await readRes.text().catch(() => "");
+    throw new Error(`Failed locating key ${keyVal} in ${sheetName}: ${readRes.status} ${errText}`);
+  }
+
+  const readJson = await readRes.json();
+  const rawColValues = Array.isArray(readJson.values) ? readJson.values : [];
+  const targetStr = String(keyVal);
+  const matchRows = [];
+  for (let i = 1; i < rawColValues.length; i += 1) {
+    const cellVal = String(rawColValues[i]?.[0] ?? "");
+    if (cellVal === targetStr) {
+      matchRows.push(i + 1);
+    }
+  }
+
+  if (matchRows.length === 1) {
+    return updateSingleRowInSheet(tabName, matchRows[0], rowObj);
+  }
+  if (matchRows.length > 1) {
+    // Clean up duplicate keyed rows in remote sheet using the deduplicated cache state.
+    return rewriteEntireTab(tabName);
+  }
+  return appendSingleRowToSheet(tabName, rowObj);
+}
+
 export async function loadAllTabsFromSheet(force = false) {
   if (!force && tableCache && Date.now() - lastLoadedAt < CACHE_TTL_MS) {
     return tableCache;
@@ -683,7 +722,7 @@ export async function upsertTabRow(
       if (!offlineMode) scheduleDebouncedRewrite(tabName);
     } else {
       await enqueueTabWrite(tabName, () =>
-        updateSingleRowInSheet(tabName, existingIdx + 2, updatedRow)
+        updateSingleRowByKeyInSheet(tabName, keyCol, keyVal, updatedRow)
       );
       rows[existingIdx] = updatedRow;
       tableCache.set(tabName, rows);
@@ -739,7 +778,7 @@ export async function updateTabRowByKey(
   if (deferSheetSync || offlineMode) {
     if (!offlineMode) scheduleDebouncedRewrite(tabName);
   } else {
-    await enqueueTabWrite(tabName, () => updateSingleRowInSheet(tabName, idx + 2, merged));
+    await enqueueTabWrite(tabName, () => updateSingleRowByKeyInSheet(tabName, keyCol, keyVal, merged));
   }
   return merged;
 }
