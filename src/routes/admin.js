@@ -149,6 +149,16 @@ const crmStatusEnum = z.enum([
   "Lost",
 ]);
 
+const crmCallStatusEnum = z.enum([
+  "Not Called",
+  "Call Connected",
+  "Call Not Connected",
+  "No Answer",
+  "Busy / Callback",
+  "Switched Off",
+  "Wrong Number",
+]);
+
 const createCrmLeadSchema = z.object({
   fullName: z.string().trim().min(1, "Name is required.").max(160),
   company: z.string().trim().max(180).optional().default(""),
@@ -162,6 +172,7 @@ const createCrmLeadSchema = z.object({
     .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), "Enter a valid email address."),
   source: z.string().trim().max(80).optional().default("External"),
   status: crmStatusEnum.optional().default("New"),
+  callStatus: crmCallStatusEnum.optional().default("Not Called"),
   notes: z.string().trim().max(4000).optional().default(""),
 });
 
@@ -177,6 +188,7 @@ const patchCrmLeadSchema = z.object({
     .optional(),
   source: z.string().trim().max(80).optional(),
   status: crmStatusEnum.optional(),
+  callStatus: crmCallStatusEnum.optional(),
   notes: z.string().trim().max(4000).optional(),
   appendNote: z.string().trim().min(1).max(4000).optional(),
 });
@@ -273,9 +285,11 @@ router.patch("/crm/:id", requirePermission("crm:write"), async (req, res, next) 
     const updated = await updateCrmLeadRow(id, body, req.adminUser);
     const actionDesc = body.appendNote
       ? `Added CRM note on ${id}: "${body.appendNote.slice(0, 60)}"`
-      : body.status && body.status !== existing.status
-        ? `Updated CRM lead ${id} status to ${body.status}`
-        : `Updated CRM lead ${id}`;
+      : body.callStatus && body.callStatus !== existing.callStatus
+        ? `Updated CRM lead ${id} call status to ${body.callStatus}`
+        : body.status && body.status !== existing.status
+          ? `Updated CRM lead ${id} status to ${body.status}`
+          : `Updated CRM lead ${id}`;
     await appendAuditEntry(
       pool,
       actor,

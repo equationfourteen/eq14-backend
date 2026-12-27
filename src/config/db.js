@@ -335,6 +335,7 @@ export function mapCrmLeadRow(row) {
     email: String(row.email ?? ""),
     source: String(row.source || "External"),
     status: String(row.status || "New"),
+    callStatus: String(row.call_status || "Not Called"),
     notes: String(row.notes ?? ""),
     noteHistory: parseCrmNoteHistory(row.note_history),
     createdById: String(row.created_by_id ?? ""),
@@ -384,6 +385,7 @@ function buildCrmLeadRowObject(item, actorUser = null, { now = new Date().toISOS
     updated_by_email: actorEmail,
     created_at: now,
     updated_at: now,
+    call_status: item.callStatus || "Not Called",
   };
 }
 
@@ -490,6 +492,10 @@ export async function updateCrmLeadRow(id, patch, actorUser = null) {
   if (patch.status !== undefined && patch.status !== existing.status) {
     dbPatch.status = patch.status;
     changeParts.push(`status → ${patch.status}`);
+  }
+  if (patch.callStatus !== undefined && patch.callStatus !== existing.callStatus) {
+    dbPatch.call_status = patch.callStatus;
+    changeParts.push(`call → ${patch.callStatus}`);
   }
 
   const nextHistory = [...(existing.noteHistory || [])];

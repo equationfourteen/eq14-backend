@@ -205,6 +205,7 @@ export const TABLE_SCHEMAS = {
     "updated_by_email",
     "created_at",
     "updated_at",
+    "call_status",
   ],
 };
 
