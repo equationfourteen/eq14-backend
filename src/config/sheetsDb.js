@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { getGoogleSpreadsheetId, googleFetch } from "./googleAuth.js";
 
@@ -235,8 +236,11 @@ const debouncedTimers = new Map();
 
 // Local file store used as a fallback when Google credentials are unavailable
 // or revoked. Keeps form submissions visible in admin even while Sheets/Drive
-// are offline. Data is mirrored to disk on every successful Google write too.
-const LOCAL_DB_PATH = path.resolve(process.cwd(), "db", "local-store.json");
+// are offline. Stored in os.tmpdir() by default so writes never trigger Node's
+// `--watch` server restart mid-request in local development.
+const LOCAL_DB_PATH = process.env.LOCAL_DB_PATH
+  ? path.resolve(process.env.LOCAL_DB_PATH)
+  : path.join(os.tmpdir(), "eq14-backend-local-store.json");
 let offlineMode = false;
 let persistTimer = null;
 let lastGoogleError = "";
