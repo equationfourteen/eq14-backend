@@ -1283,6 +1283,7 @@ export async function fetchSeoInsights() {
   const browserMap = new Map();
   const cityMap = new Map();
   const hourMap = new Map();
+  const botMap = new Map();
   const istHourFmt = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -1329,6 +1330,32 @@ export async function fetchSeoInsights() {
 
     const browserName = String(s.browser || "").trim() || "Other";
     browserMap.set(browserName, (browserMap.get(browserName) || 0) + 1);
+
+    const uaRaw = String(s.user_agent || "");
+    const uaLower = uaRaw.toLowerCase();
+    let botName = "";
+    let botCat = "automation";
+    if (uaLower.includes("gptbot")) { botName = "GPTBot"; botCat = "ai"; }
+    else if (uaLower.includes("oai-searchbot")) { botName = "OAI-SearchBot"; botCat = "ai"; }
+    else if (uaLower.includes("chatgpt-user")) { botName = "ChatGPT-User"; botCat = "ai"; }
+    else if (uaLower.includes("perplexitybot")) { botName = "PerplexityBot"; botCat = "ai"; }
+    else if (uaLower.includes("claudebot") || uaLower.includes("claude-")) { botName = "ClaudeBot"; botCat = "ai"; }
+    else if (uaLower.includes("google-extended")) { botName = "Google-Extended"; botCat = "ai"; }
+    else if (uaLower.includes("googlebot")) { botName = "Googlebot"; botCat = "search"; }
+    else if (uaLower.includes("bingbot")) { botName = "Bingbot"; botCat = "search"; }
+    else if (uaLower.includes("applebot")) { botName = "Applebot"; botCat = "search"; }
+    else if (uaLower.includes("headless") || uaLower.includes("curl") || uaLower.includes("python")) {
+      botName = "Automated / Headless";
+      botCat = "automation";
+    } else if (deviceName.toLowerCase() === "bot") {
+      botName = "Crawler / Bot";
+      botCat = "automation";
+    }
+    if (botName) {
+      const prevBot = botMap.get(botName) || { bot: botName, hits: 0, category: botCat };
+      prevBot.hits += 1;
+      botMap.set(botName, prevBot);
+    }
 
     const seenDate = new Date(s.first_seen_at || s.last_seen_at || "");
     if (!Number.isNaN(seenDate.getTime())) {
@@ -1443,6 +1470,7 @@ export async function fetchSeoInsights() {
     browserBreakdown: [...browserMap.entries()]
       .map(([browser, sessions]) => ({ browser, sessions }))
       .sort((a, b) => b.sessions - a.sessions),
+    botBreakdown: [...botMap.values()].sort((a, b) => b.hits - a.hits),
     hourlyActivity,
     dailySessions,
     pagePerformance: [...pageMap.values()]

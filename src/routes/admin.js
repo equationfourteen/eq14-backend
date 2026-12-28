@@ -1598,6 +1598,53 @@ router.get("/seo/insights", requirePermission("seo:read"), async (_req, res, nex
   }
 });
 
+router.get("/seo/verify-endpoints", requirePermission("seo:read"), async (_req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    const rawOrigin = (process.env.PUBLIC_SITE_URL || "https://www.equation14.com").trim().replace(/\/+$/, "");
+    const safeOrigin = isSafePublicHttpsUrl(rawOrigin) ? rawOrigin : "https://www.equation14.com";
+
+    const probe = async (url) => {
+      try {
+        const r = await fetch(url, {
+          headers: { "User-Agent": "EQ14-SEO-Verifier/1.0" },
+          signal: AbortSignal.timeout(6500),
+        });
+        const text = r.ok ? await r.text() : "";
+        return { ok: r.ok, status: r.status, length: text.length, text };
+      } catch {
+        return { ok: false, status: 0, length: 0, text: "" };
+      }
+    };
+
+    const [robots, llms, sitemap, home] = await Promise.all([
+      probe(`${safeOrigin}/robots.txt`),
+      probe(`${safeOrigin}/llms.txt`),
+      probe(`${safeOrigin}/sitemap.xml`),
+      probe(`${safeOrigin}/`),
+    ]);
+
+    const allowedBots = (robots.text.match(/Allow:\s*\//gi) || []).length;
+    const urlCount = (sitemap.text.match(/<loc>/gi) || []).length;
+
+    return res.json({
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      siteOrigin: safeOrigin,
+      checks: {
+        robotsTxt: { ok: robots.ok && robots.text.includes("User-"), status: robots.status, allowedDirectives: allowedBots },
+        llmsTxt: { ok: llms.ok && llms.length > 100, status: llms.status, bytes: llms.length },
+        sitemapXml: { ok: sitemap.ok && urlCount > 0, status: sitemap.status, urls: urlCount },
+        faqSchema: { ok: home.ok && home.text.includes("FAQPage") },
+        orgSchema: { ok: home.ok && (home.text.includes("EducationalOrganization") || home.text.includes("Organization")) },
+        ga4Tag: { ok: home.ok && home.text.includes("G-3V20G0TXMF") },
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 const importGscSchema = z.object({
   replaceExisting: z.boolean().default(false),
   rows: z.array(
