@@ -87,7 +87,12 @@ app.use((req, res, next) => {
   ) {
     return next();
   }
-  if (req.path === "/api/admin/docs" || req.path.startsWith("/api/admin/docs/")) {
+  if (
+    req.path === "/api/admin/docs" ||
+    req.path.startsWith("/api/admin/docs/") ||
+    req.path === "/api/admin/seo" ||
+    req.path.startsWith("/api/admin/seo/")
+  ) {
     return docsJsonParser(req, res, next);
   }
   return standardJsonParser(req, res, next);
