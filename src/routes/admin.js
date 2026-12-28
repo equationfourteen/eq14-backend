@@ -2280,6 +2280,33 @@ const trendsQuerySchema = z.object({
   country: z.enum(["in", "us", "gb", "ae", "sg"]).default("in"),
 });
 
+const OFF_TOPIC_TREND_TERMS = [
+  "job",
+  "jobs",
+  "hiring",
+  "salary",
+  "salaries",
+  "vacancy",
+  "vacancies",
+  "career",
+  "careers",
+  "resume",
+  "indiana",
+  "indianapolis",
+  "ohio",
+  "texas",
+  "co uk",
+  "co to",
+  "co to jest",
+  "near me",
+  "free download",
+];
+
+function isOffTopicTrendTerm(term) {
+  const normalized = ` ${String(term || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
+  return OFF_TOPIC_TREND_TERMS.some((bad) => normalized.includes(` ${bad} `));
+}
+
 router.post("/seo/trends", requirePermission("seo:read"), async (req, res, next) => {
   try {
     const body = trendsQuerySchema.parse(req.body);
@@ -2313,7 +2340,7 @@ router.post("/seo/trends", requirePermission("seo:read"), async (req, res, next)
           const list = Array.isArray(payload?.[1]) ? payload[1] : [];
           list.forEach((rawTerm, idx) => {
             const term = String(rawTerm || "").trim();
-            if (!term) return;
+            if (!term || term.length < 4 || isOffTopicTrendTerm(term)) return;
             const norm = term.toLowerCase();
             if (seenTerms.has(norm)) return;
             seenTerms.add(norm);
