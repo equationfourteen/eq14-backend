@@ -46,6 +46,7 @@ import {
   getAnalyticsAccessToken,
   getGoogleAuthMetadata,
   getSearchConsoleAccessToken,
+  getSearchConsoleWriteToken,
 } from "../config/googleAuth.js";
 import { deleteDriveFile, inspectDriveStorage, uploadFileToDrive } from "../config/googleDrive.js";
 import { hashPassword, hasUserPermission, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
@@ -1724,6 +1725,7 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
       startDate,
       endDate,
       dimensions: ["query", "page"],
+      dataState: "all",
       rowLimit: 250,
     });
 
@@ -1744,6 +1746,7 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
               startDate,
               endDate,
               dimensions: ["query", "page"],
+              dataState: "all",
               rowLimit: 250,
             });
             if (retryResp.ok) {
@@ -1769,15 +1772,32 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
       });
     }
 
-    const [totalsResp, pagesResp, sitemapsResp] = await Promise.all([
-      queryGscAnalytics(resolvedSiteUrl, token, { startDate, endDate, dimensions: [] }).catch(
-        () => null
-      ),
+    const [queryOnlyResp, totalsResp, pagesResp, dateResp, sitemapsResp] = await Promise.all([
+      queryGscAnalytics(resolvedSiteUrl, token, {
+        startDate,
+        endDate,
+        dimensions: ["query"],
+        dataState: "all",
+        rowLimit: 250,
+      }).catch(() => null),
+      queryGscAnalytics(resolvedSiteUrl, token, {
+        startDate,
+        endDate,
+        dimensions: [],
+        dataState: "all",
+      }).catch(() => null),
       queryGscAnalytics(resolvedSiteUrl, token, {
         startDate,
         endDate,
         dimensions: ["page"],
+        dataState: "all",
         rowLimit: 25,
+      }).catch(() => null),
+      queryGscAnalytics(resolvedSiteUrl, token, {
+        startDate,
+        endDate,
+        dimensions: ["date"],
+        dataState: "all",
       }).catch(() => null),
       fetch(
         `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
@@ -1808,10 +1828,31 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
       };
     });
 
+    // If query+page was anonymized at low volume, merge property-level query rows
+    if (parsedRows.length === 0 && queryOnlyResp?.ok) {
+      const qoJson = await queryOnlyResp.json().catch(() => null);
+      const qoRows = Array.isArray(qoJson?.rows) ? qoJson.rows : [];
+      for (const row of qoRows) {
+        const query = String(row.keys?.[0] || "").trim();
+        if (!query) continue;
+        parsedRows.push({
+          keyword: query,
+          pagePath: "/",
+          source: "gsc",
+          clicks: Number(row.clicks || 0),
+          impressions: Number(row.impressions || 0),
+          ctr: Number(row.ctr || 0),
+          position: Number(row.position || 0),
+        });
+      }
+    }
+
     const totalsJson = totalsResp?.ok ? await totalsResp.json().catch(() => null) : null;
     const totalRow = Array.isArray(totalsJson?.rows) ? totalsJson.rows[0] : null;
     const pagesJson = pagesResp?.ok ? await pagesResp.json().catch(() => null) : null;
+    const dateJson = dateResp?.ok ? await dateResp.json().catch(() => null) : null;
     const sitemapsJson = sitemapsResp?.ok ? await sitemapsResp.json().catch(() => null) : null;
+    const gscDateFmt = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" });
 
     const gscInsights = {
       siteUrl: resolvedSiteUrl,
@@ -1832,6 +1873,19 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
         }
         return {
           pagePath,
+          clicks: Number(r.clicks || 0),
+          impressions: Number(r.impressions || 0),
+          ctr: Number(((Number(r.ctr || 0)) * 100).toFixed(2)),
+          position: r.position ? Number(Number(r.position).toFixed(1)) : null,
+        };
+      }),
+      dailyTrend: (Array.isArray(dateJson?.rows) ? dateJson.rows : []).slice(-14).map((r) => {
+        const iso = String(r.keys?.[0] || "");
+        const parsed = iso ? new Date(`${iso}T00:00:00Z`) : null;
+        const label = parsed && !Number.isNaN(parsed.getTime()) ? gscDateFmt.format(parsed) : iso;
+        return {
+          dateKey: iso,
+          label,
           clicks: Number(r.clicks || 0),
           impressions: Number(r.impressions || 0),
           ctr: Number(((Number(r.ctr || 0)) * 100).toFixed(2)),
@@ -1875,6 +1929,78 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
     );
 
     return res.json({ ok: true, importedCount, seoConfig: savedSeo, insights, gscInsights });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const resubmitSitemapSchema = z.object({
+  siteUrl: z
+    .string()
+    .trim()
+    .optional()
+    .transform((val) => val || (process.env.GSC_SITE_URL || "sc-domain:equation14.com").trim()),
+  sitemapUrl: z
+    .string()
+    .trim()
+    .url()
+    .optional()
+    .default("https://www.equation14.com/sitemap.xml"),
+});
+
+router.post("/seo/gsc-resubmit-sitemap", requirePermission("seo:write"), async (req, res, next) => {
+  try {
+    const body = resubmitSitemapSchema.parse(req.body || {});
+    const token = await getSearchConsoleWriteToken();
+    const putUrl = `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+      body.siteUrl
+    )}/sitemaps/${encodeURIComponent(body.sitemapUrl)}`;
+    const putResp = await fetch(putUrl, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!putResp.ok) {
+      const errText = await putResp.text().catch(() => "");
+      return res.status(putResp.status).json({
+        ok: false,
+        error: `Could not resubmit sitemap (${putResp.status}): ${errText.slice(0, 200)}`,
+      });
+    }
+
+    const listResp = await fetch(
+      `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+        body.siteUrl
+      )}/sitemaps`,
+      { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) }
+    ).catch(() => null);
+    const listJson = listResp?.ok ? await listResp.json().catch(() => null) : null;
+    const pool = await ensureDatabaseReady();
+    const prevInsights = (await fetchSeoInsights(pool))?.gscInsights;
+    if (prevInsights && Array.isArray(listJson?.sitemap)) {
+      const updatedGsc = {
+        ...prevInsights,
+        fetchedAt: new Date().toISOString(),
+        sitemaps: listJson.sitemap.map((sm) => {
+          const contents = Array.isArray(sm.contents) ? sm.contents : [];
+          return {
+            path: String(sm.path || ""),
+            lastSubmitted: String(sm.lastSubmitted || ""),
+            lastDownloaded: String(sm.lastDownloaded || ""),
+            warnings: Number(sm.warnings || 0),
+            errors: Number(sm.errors || 0),
+            submitted: contents.reduce((sum, c) => sum + Number(c.submitted || 0), 0),
+            indexed: contents.reduce((sum, c) => sum + Number(c.indexed || 0), 0),
+          };
+        }),
+      };
+      await saveGscInsights(pool, updatedGsc);
+    }
+
+    const actor = req.adminUser?.email || "Admin Desk";
+    await appendAuditEntry(pool, actor, "Resubmitted sitemap.xml to Google Search Console", body.sitemapUrl);
+    const insights = await fetchSeoInsights(pool);
+    return res.json({ ok: true, insights });
   } catch (error) {
     return next(error);
   }

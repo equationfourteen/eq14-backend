@@ -335,6 +335,17 @@ export function getSearchConsoleAccessToken() {
 }
 
 /**
+ * Mints a read/write Search Console access token so the admin can resubmit
+ * sitemaps when indexed URLs drop behind. Requires siteFullUser on GSC.
+ */
+export function getSearchConsoleWriteToken() {
+  return mintScopedServiceAccountToken(
+    "https://www.googleapis.com/auth/webmasters",
+    "Search Console Write"
+  );
+}
+
+/**
  * Mints a read-only Google Analytics 4 Data API access token via the Service Account.
  * Works once the Service Account email has Viewer access on the GA4 property.
  */
