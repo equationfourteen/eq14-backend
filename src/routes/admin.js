@@ -1864,21 +1864,48 @@ router.post("/seo/gsc-sync", requirePermission("seo:write"), async (req, res, ne
         ctr: Number(((Number(totalRow?.ctr || 0)) * 100).toFixed(2)),
         position: totalRow?.position ? Number(Number(totalRow.position).toFixed(1)) : null,
       },
-      topPages: (Array.isArray(pagesJson?.rows) ? pagesJson.rows : []).map((r) => {
-        let pagePath;
-        try {
-          pagePath = new URL(String(r.keys?.[0] || "https://equation14.com/")).pathname || "/";
-        } catch {
-          pagePath = String(r.keys?.[0] || "/");
+      topPages: (() => {
+        const merged = new Map();
+        for (const r of Array.isArray(pagesJson?.rows) ? pagesJson.rows : []) {
+          let pagePath;
+          try {
+            pagePath = new URL(String(r.keys?.[0] || "https://equation14.com/")).pathname || "/";
+          } catch {
+            pagePath = String(r.keys?.[0] || "/");
+          }
+          const normalizedPath = pagePath === "/" ? "/" : pagePath.replace(/\/+$/, "") + "/";
+          const clicks = Number(r.clicks || 0);
+          const impressions = Number(r.impressions || 0);
+          const pos = r.position ? Number(r.position) : null;
+          const prev = merged.get(normalizedPath) || {
+            pagePath: normalizedPath,
+            clicks: 0,
+            impressions: 0,
+            weightedPosSum: 0,
+            weightedPosCount: 0,
+          };
+          prev.clicks += clicks;
+          prev.impressions += impressions;
+          if (pos !== null) {
+            const weight = Math.max(1, impressions);
+            prev.weightedPosSum += pos * weight;
+            prev.weightedPosCount += weight;
+          }
+          merged.set(normalizedPath, prev);
         }
-        return {
-          pagePath,
-          clicks: Number(r.clicks || 0),
-          impressions: Number(r.impressions || 0),
-          ctr: Number(((Number(r.ctr || 0)) * 100).toFixed(2)),
-          position: r.position ? Number(Number(r.position).toFixed(1)) : null,
-        };
-      }),
+        return [...merged.values()]
+          .map((item) => ({
+            pagePath: item.pagePath,
+            clicks: item.clicks,
+            impressions: item.impressions,
+            ctr: item.impressions > 0 ? Number(((item.clicks / item.impressions) * 100).toFixed(2)) : 0,
+            position:
+              item.weightedPosCount > 0
+                ? Number((item.weightedPosSum / item.weightedPosCount).toFixed(1))
+                : null,
+          }))
+          .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions);
+      })(),
       dailyTrend: (Array.isArray(dateJson?.rows) ? dateJson.rows : []).slice(-14).map((r) => {
         const iso = String(r.keys?.[0] || "");
         const parsed = iso ? new Date(`${iso}T00:00:00Z`) : null;
