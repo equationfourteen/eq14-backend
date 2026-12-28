@@ -1277,6 +1277,8 @@ export async function fetchSeoInsights() {
   const channelMap = new Map();
   const landingLeadMap = new Map();
   const capturedQueriesMap = new Map();
+  const countryMap = new Map();
+  const dailySessionMap = new Map();
 
   for (const s of sessionRows) {
     const channel = classifyReferrerChannel(s.referrer);
@@ -1284,6 +1286,29 @@ export async function fetchSeoInsights() {
     entry.sessions += 1;
     if (s.lead_id) entry.leads += 1;
     channelMap.set(channel, entry);
+
+    const countryName = String(s.country || "").trim() || "Unknown";
+    const cityName = String(s.city || "").trim();
+    const countryEntry = countryMap.get(countryName) || {
+      country: countryName,
+      sessions: 0,
+      leads: 0,
+      cities: new Map(),
+    };
+    countryEntry.sessions += 1;
+    if (s.lead_id) countryEntry.leads += 1;
+    if (cityName) {
+      countryEntry.cities.set(cityName, (countryEntry.cities.get(cityName) || 0) + 1);
+    }
+    countryMap.set(countryName, countryEntry);
+
+    const dayKey = toIstDateKey(s.first_seen_at || s.last_seen_at);
+    if (dayKey) {
+      const dayEntry = dailySessionMap.get(dayKey) || { sessions: 0, leads: 0 };
+      dayEntry.sessions += 1;
+      if (s.lead_id) dayEntry.leads += 1;
+      dailySessionMap.set(dayKey, dayEntry);
+    }
 
     const lp = normalizePagePath(s.landing_page || "/");
     if (s.lead_id) {
@@ -1304,6 +1329,44 @@ export async function fetchSeoInsights() {
       if (s.lead_id) existingQ.leads += 1;
       capturedQueriesMap.set(qKey, existingQ);
     }
+  }
+
+  const countryBreakdown = [...countryMap.values()]
+    .map((c) => {
+      let topCity = "";
+      let topCityCount = 0;
+      for (const [city, count] of c.cities.entries()) {
+        if (count > topCityCount) {
+          topCityCount = count;
+          topCity = city;
+        }
+      }
+      return {
+        country: c.country,
+        sessions: c.sessions,
+        leads: c.leads,
+        topCity,
+      };
+    })
+    .sort((a, b) => b.sessions - a.sessions || b.leads - a.leads);
+
+  const dayLabelFmt = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "numeric",
+    month: "short",
+  });
+  const dailySessions = [];
+  const nowMs = Date.now();
+  for (let offset = 13; offset >= 0; offset -= 1) {
+    const d = new Date(nowMs - offset * 24 * 60 * 60 * 1000);
+    const dateKey = toIstDateKey(d);
+    const counts = dailySessionMap.get(dateKey) || { sessions: 0, leads: 0 };
+    dailySessions.push({
+      dateKey,
+      label: dayLabelFmt.format(d),
+      sessions: counts.sessions,
+      leads: counts.leads,
+    });
   }
 
   const pageMap = new Map();
@@ -1329,6 +1392,8 @@ export async function fetchSeoInsights() {
       lastSeenAt: r.last_seen_at || new Date().toISOString(),
     })),
     referrerBreakdown: [...channelMap.values()].sort((a, b) => b.sessions - a.sessions),
+    countryBreakdown,
+    dailySessions,
     pagePerformance: [...pageMap.values()]
       .map((p) => ({
         pagePath: p.pagePath,

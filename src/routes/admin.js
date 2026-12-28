@@ -1958,6 +1958,28 @@ router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, ne
             orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
             limit: "8",
           },
+          {
+            dateRanges: [{ startDate, endDate }],
+            dimensions: [{ name: "country" }],
+            metrics: [
+              { name: "sessions" },
+              { name: "activeUsers" },
+              { name: "screenPageViews" },
+            ],
+            orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+            limit: "15",
+          },
+          {
+            dateRanges: [{ startDate, endDate }],
+            dimensions: [{ name: "date" }],
+            metrics: [
+              { name: "sessions" },
+              { name: "activeUsers" },
+              { name: "screenPageViews" },
+            ],
+            orderBys: [{ dimension: { dimensionName: "date" }, desc: false }],
+            limit: "31",
+          },
         ],
       }),
       signal: AbortSignal.timeout(12000),
@@ -1978,6 +2000,7 @@ router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, ne
     const gaJson = await response.json();
     const reports = Array.isArray(gaJson?.reports) ? gaJson.reports : [];
     const totalVals = reports[0]?.rows?.[0]?.metricValues || [];
+    const gaDateFmt = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" });
 
     const ga4Insights = {
       propertyId: body.propertyId,
@@ -2002,6 +2025,25 @@ router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, ne
         sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
         activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
       })),
+      countries: (reports[3]?.rows || []).map((r) => ({
+        country: String(r.dimensionValues?.[0]?.value || "Unknown"),
+        sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+        activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+        pageViews: Math.round(Number(r.metricValues?.[2]?.value || 0)),
+      })),
+      dailyTrend: (reports[4]?.rows || []).map((r) => {
+        const raw = String(r.dimensionValues?.[0]?.value || "");
+        const iso = raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}` : raw;
+        const parsed = iso ? new Date(`${iso}T00:00:00Z`) : null;
+        const label = parsed && !Number.isNaN(parsed.getTime()) ? gaDateFmt.format(parsed) : iso;
+        return {
+          dateKey: iso,
+          label,
+          sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+          activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+          pageViews: Math.round(Number(r.metricValues?.[2]?.value || 0)),
+        };
+      }),
     };
 
     const pool = await ensureDatabaseReady();
