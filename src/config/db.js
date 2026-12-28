@@ -1279,6 +1279,15 @@ export async function fetchSeoInsights() {
   const capturedQueriesMap = new Map();
   const countryMap = new Map();
   const dailySessionMap = new Map();
+  const deviceMap = new Map();
+  const browserMap = new Map();
+  const cityMap = new Map();
+  const hourMap = new Map();
+  const istHourFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    hour12: false,
+  });
 
   for (const s of sessionRows) {
     const channel = classifyReferrerChannel(s.referrer);
@@ -1299,8 +1308,35 @@ export async function fetchSeoInsights() {
     if (s.lead_id) countryEntry.leads += 1;
     if (cityName) {
       countryEntry.cities.set(cityName, (countryEntry.cities.get(cityName) || 0) + 1);
+      const cityKey = `${cityName}::${countryName}`;
+      const cityEntry = cityMap.get(cityKey) || {
+        city: cityName,
+        country: countryName,
+        sessions: 0,
+        leads: 0,
+      };
+      cityEntry.sessions += 1;
+      if (s.lead_id) cityEntry.leads += 1;
+      cityMap.set(cityKey, cityEntry);
     }
     countryMap.set(countryName, countryEntry);
+
+    const deviceName = String(s.device_type || "").trim() || "Desktop";
+    const devEntry = deviceMap.get(deviceName) || { device: deviceName, sessions: 0, leads: 0 };
+    devEntry.sessions += 1;
+    if (s.lead_id) devEntry.leads += 1;
+    deviceMap.set(deviceName, devEntry);
+
+    const browserName = String(s.browser || "").trim() || "Other";
+    browserMap.set(browserName, (browserMap.get(browserName) || 0) + 1);
+
+    const seenDate = new Date(s.first_seen_at || s.last_seen_at || "");
+    if (!Number.isNaN(seenDate.getTime())) {
+      const hr = Number.parseInt(istHourFmt.format(seenDate), 10) % 24;
+      if (Number.isFinite(hr)) {
+        hourMap.set(hr, (hourMap.get(hr) || 0) + 1);
+      }
+    }
 
     const dayKey = toIstDateKey(s.first_seen_at || s.last_seen_at);
     if (dayKey) {
@@ -1379,6 +1415,15 @@ export async function fetchSeoInsights() {
     pageMap.set(path, row);
   }
 
+  const hourlyActivity = [];
+  for (let hr = 0; hr < 24; hr += 1) {
+    hourlyActivity.push({
+      hour: hr,
+      label: `${String(hr).padStart(2, "0")}:00`,
+      sessions: hourMap.get(hr) || 0,
+    });
+  }
+
   return {
     keywordMetrics: metricRows.slice(0, 300).map((r) => ({
       id: String(r.id),
@@ -1393,6 +1438,12 @@ export async function fetchSeoInsights() {
     })),
     referrerBreakdown: [...channelMap.values()].sort((a, b) => b.sessions - a.sessions),
     countryBreakdown,
+    cityBreakdown: [...cityMap.values()].sort((a, b) => b.sessions - a.sessions || b.leads - a.leads).slice(0, 15),
+    deviceBreakdown: [...deviceMap.values()].sort((a, b) => b.sessions - a.sessions),
+    browserBreakdown: [...browserMap.entries()]
+      .map(([browser, sessions]) => ({ browser, sessions }))
+      .sort((a, b) => b.sessions - a.sessions),
+    hourlyActivity,
     dailySessions,
     pagePerformance: [...pageMap.values()]
       .map((p) => ({

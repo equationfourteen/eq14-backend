@@ -2002,6 +2002,43 @@ router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, ne
     const totalVals = reports[0]?.rows?.[0]?.metricValues || [];
     const gaDateFmt = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" });
 
+    // Optional second lightweight batch for deviceCategory & city
+    let extraReports = [];
+    try {
+      const extraRes = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              dateRanges: [{ startDate, endDate }],
+              dimensions: [{ name: "deviceCategory" }],
+              metrics: [{ name: "sessions" }, { name: "activeUsers" }],
+              orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+              limit: "6",
+            },
+            {
+              dateRanges: [{ startDate, endDate }],
+              dimensions: [{ name: "city" }, { name: "country" }],
+              metrics: [{ name: "sessions" }, { name: "activeUsers" }],
+              orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+              limit: "12",
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (extraRes.ok) {
+        const extraJson = await extraRes.json();
+        extraReports = Array.isArray(extraJson?.reports) ? extraJson.reports : [];
+      }
+    } catch {
+      extraReports = [];
+    }
+
     const ga4Insights = {
       propertyId: body.propertyId,
       measurementId: body.measurementId || "G-3V20G0TXMF",
@@ -2044,6 +2081,17 @@ router.post("/seo/ga4-sync", requirePermission("seo:write"), async (req, res, ne
           pageViews: Math.round(Number(r.metricValues?.[2]?.value || 0)),
         };
       }),
+      devices: (extraReports[0]?.rows || []).map((r) => ({
+        device: String(r.dimensionValues?.[0]?.value || "desktop"),
+        sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+        activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+      })),
+      cities: (extraReports[1]?.rows || []).map((r) => ({
+        city: String(r.dimensionValues?.[0]?.value || "Unknown"),
+        country: String(r.dimensionValues?.[1]?.value || ""),
+        sessions: Math.round(Number(r.metricValues?.[0]?.value || 0)),
+        activeUsers: Math.round(Number(r.metricValues?.[1]?.value || 0)),
+      })),
     };
 
     const pool = await ensureDatabaseReady();
