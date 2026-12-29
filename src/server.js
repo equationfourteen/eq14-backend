@@ -50,7 +50,8 @@ const allowedOrigins = [
   ]),
 ];
 
-const allowVercelPreviews = process.env.ALLOW_VERCEL_PREVIEWS === "true";
+const allowVercelPreviews =
+  process.env.ALLOW_VERCEL_PREVIEWS === "true" && process.env.NODE_ENV !== "production";
 
 function isOriginAllowed(origin) {
   const normalized = origin.replace(/\/+$/, "");
@@ -142,23 +143,13 @@ app.get("/api/health", async (_req, res) => {
     res.json({
       ok: true,
       status: dbMeta.offline ? "degraded" : "healthy",
-      database: dbMeta.provider,
-      spreadsheetId: dbMeta.spreadsheetId || "",
-      serviceAccount: dbMeta.clientEmail || "",
-      ...(dbMeta.offline
-        ? {
-            warning:
-              "Google Sheets/Drive are unavailable. Using local file store so the app keeps working.",
-            googleError: dbMeta.googleError || "",
-          }
-        : {}),
+      database: dbMeta.offline ? "local-fallback" : "connected",
     });
-  } catch (error) {
-    const { message } = extractErrorInfo(error);
+  } catch {
     res.status(503).json({
       ok: false,
       status: "degraded",
-      error: message,
+      error: "Service temporarily unavailable.",
     });
   }
 });

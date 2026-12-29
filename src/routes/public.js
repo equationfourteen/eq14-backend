@@ -327,7 +327,7 @@ router.get("/media/:fileId", async (req, res, next) => {
     let entry = readMediaCache(fileId);
 
     if (!entry && !rangeHeader) {
-      const result = await fetchDriveFileStream(fileId);
+      const result = await fetchDriveFileStream(fileId, "", { publicOnly: true });
       if (!result.ok) {
         return res.status(result.status || 404).json({ ok: false, error: result.error });
       }
@@ -367,7 +367,7 @@ router.get("/media/:fileId", async (req, res, next) => {
     }
 
     // Not cached yet (ranged request for a large file): proxy the range from Drive.
-    const result = await fetchDriveFileStream(fileId, rangeHeader);
+    const result = await fetchDriveFileStream(fileId, rangeHeader, { publicOnly: true });
     if (!result.ok) {
       return res.status(result.status || 404).json({ ok: false, error: result.error });
     }

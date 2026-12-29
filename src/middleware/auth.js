@@ -35,6 +35,49 @@ function buildRootUser(envEmail) {
   };
 }
 
+// Constant dummy scrypt hash used when no matching user exists so login timing
+// cannot reveal whether an email is registered (eliminates password/account oracle).
+const DUMMY_SCRYPT_HASH =
+  "scrypt$00112233445566778899aabbccddeeff$" + "0".repeat(128);
+
+// In-memory JWT revocation & per-user invalidation timestamps (cleared past TTL).
+const MAX_REVOKED_TOKENS = 5000;
+const revokedJtis = new Map();
+const userInvalidBefore = new Map();
+
+function pruneRevokedTokens(now = Date.now()) {
+  for (const [jti, expMs] of revokedJtis.entries()) {
+    if (expMs <= now) revokedJtis.delete(jti);
+  }
+  while (revokedJtis.size > MAX_REVOKED_TOKENS) {
+    const first = revokedJtis.keys().next().value;
+    if (first === undefined) break;
+    revokedJtis.delete(first);
+  }
+}
+
+export function revokeAdminToken(decodedOrToken) {
+  try {
+    const decoded =
+      typeof decodedOrToken === "string"
+        ? jwt.verify(decodedOrToken, getJwtSecret(), { algorithms: ["HS256"] })
+        : decodedOrToken;
+    const jti = typeof decoded?.jti === "string" ? decoded.jti : "";
+    if (!jti) return;
+    pruneRevokedTokens();
+    const expMs = typeof decoded.exp === "number" ? decoded.exp * 1000 : Date.now() + 8 * 3600 * 1000;
+    revokedJtis.set(jti, expMs);
+  } catch {
+    // Ignore invalid/expired token on logout
+  }
+}
+
+export function invalidateUserTokens(userId) {
+  const id = String(userId || "").trim();
+  if (!id) return;
+  userInvalidBefore.set(id, Date.now());
+}
+
 export async function authenticateAdminUser(email, passcode) {
   const normalizedEmail = email.trim().toLowerCase();
   const envEmail = (process.env.ADMIN_EMAIL || "admin@equation14.com").trim().toLowerCase();
@@ -58,11 +101,10 @@ export async function authenticateAdminUser(email, passcode) {
     const matchesRootEnv =
       dbUser.isRoot && envPass && safeCompare(normalizedEmail, envEmail) && safeCompare(passcode, envPass);
 
-    if (!matchesDb && !matchesRootEnv) {
+    // Return identical 401 regardless of password correctness or suspension status
+    // so attackers cannot probe whether a suspended account's password was right.
+    if ((!matchesDb && !matchesRootEnv) || !dbUser.isActive) {
       return { ok: false, status: 401, error: "Invalid admin credentials." };
-    }
-    if (!dbUser.isActive) {
-      return { ok: false, status: 403, error: "Account suspended by Main Administrator." };
     }
 
     await recordAdminLoginTimestamp(dbUser.id);
@@ -71,6 +113,8 @@ export async function authenticateAdminUser(email, passcode) {
     return { ok: true, user: cleanUser };
   }
 
+  // Always perform a dummy scrypt work factor when email is unknown or falls back to env check.
+  verifyPassword(passcode, DUMMY_SCRYPT_HASH);
   if (envPass && safeCompare(normalizedEmail, envEmail) && safeCompare(passcode, envPass)) {
     return { ok: true, user: buildRootUser(envEmail) };
   }
@@ -81,6 +125,7 @@ export async function authenticateAdminUser(email, passcode) {
 export function signAdminToken(user) {
   return jwt.sign(
     {
+      jti: crypto.randomUUID(),
       sub: user.email,
       uid: user.id,
       role: "admin",
@@ -90,7 +135,7 @@ export function signAdminToken(user) {
     getJwtSecret(),
     {
       algorithm: "HS256",
-      expiresIn: "12h",
+      expiresIn: "8h",
     }
   );
 }
@@ -109,10 +154,21 @@ export async function requireAdmin(req, res, next) {
       return res.status(403).json({ ok: false, error: "Forbidden." });
     }
 
+    const jti = typeof decoded.jti === "string" ? decoded.jti : "";
+    if (jti && revokedJtis.has(jti)) {
+      return res.status(401).json({ ok: false, error: "Session has been signed out." });
+    }
+
+    const uid = typeof decoded.uid === "string" ? decoded.uid : "";
+    const invalidBeforeMs = uid ? userInvalidBefore.get(uid) || 0 : 0;
+    const issuedAtMs = typeof decoded.iat === "number" ? decoded.iat * 1000 : 0;
+    if (invalidBeforeMs && issuedAtMs < invalidBeforeMs) {
+      return res.status(401).json({ ok: false, error: "Session invalidated. Please sign in again." });
+    }
+
     const envEmail = (process.env.ADMIN_EMAIL || "admin@equation14.com").trim().toLowerCase();
     try {
       const pool = await ensureDatabaseReady();
-      const uid = typeof decoded.uid === "string" ? decoded.uid : "";
       const liveUser = uid
         ? await findAdminUserById(pool, uid)
         : await findAdminUserByEmail(pool, String(decoded.sub));
@@ -122,6 +178,7 @@ export async function requireAdmin(req, res, next) {
           return res.status(403).json({ ok: false, error: "Account has been suspended." });
         }
         req.adminUser = liveUser;
+        req.adminTokenDecoded = decoded;
         return next();
       }
     } catch (dbError) {
@@ -132,6 +189,7 @@ export async function requireAdmin(req, res, next) {
 
     if (String(decoded.sub || "").toLowerCase() === envEmail) {
       req.adminUser = buildRootUser(envEmail);
+      req.adminTokenDecoded = decoded;
       return next();
     }
 

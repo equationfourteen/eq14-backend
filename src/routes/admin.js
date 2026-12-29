@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import express, { Router } from "express";
 import { z } from "zod";
 import {
@@ -50,7 +52,7 @@ import {
 } from "../config/googleAuth.js";
 import { deleteDriveFile, inspectDriveStorage, uploadFileToDrive } from "../config/googleDrive.js";
 import { hashPassword, hasUserPermission, normalizePermissions, resolveRolePermissions } from "../config/permissions.js";
-import { requireAdmin, requirePermission } from "../middleware/auth.js";
+import { invalidateUserTokens, requireAdmin, requirePermission } from "../middleware/auth.js";
 
 const router = Router();
 router.use(requireAdmin);
@@ -936,7 +938,7 @@ router.post("/site-builder/rebuild", requirePermission("content:write"), async (
     const pool = await ensureDatabaseReady();
     const config = await getSiteBuilderConfig();
     const webhookUrl = config.rebuildWebhookUrl || (await getSeoConfig(pool))?.geo?.rebuildWebhookUrl || "";
-    if (!webhookUrl || !isSafePublicHttpsUrl(webhookUrl)) {
+    if (!webhookUrl || !(await assertPublicHttpsTarget(webhookUrl))) {
       return res.status(400).json({
         ok: false,
         error: "No valid public HTTPS rebuild webhook configured in SEO / GEO settings.",
@@ -944,6 +946,7 @@ router.post("/site-builder/rebuild", requirePermission("content:write"), async (
     }
     const resp = await fetch(webhookUrl, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ trigger: "eq14-admin-site-builder-sync", timestamp: new Date().toISOString() }),
       signal: AbortSignal.timeout(10000),
@@ -1262,6 +1265,14 @@ router.patch("/users/:id", requirePermission("iam:manage"), async (req, res, nex
 
     if (Object.keys(patch).length > 0) {
       await updateAdminUserRow(id, patch);
+      if (
+        patch.is_active === "0" ||
+        patch.password_hash !== undefined ||
+        patch.role_name !== undefined ||
+        patch.permissions !== undefined
+      ) {
+        invalidateUserTokens(id);
+      }
       await appendAuditEntry(pool, actor, "Updated IAM permissions / status", target.email);
     }
 
@@ -1290,6 +1301,7 @@ router.delete("/users/:id", requirePermission("iam:manage"), async (req, res, ne
     }
 
     await deleteAdminUserRow(id);
+    invalidateUserTokens(id);
     await appendAuditEntry(pool, actor, "Deleted IAM user", target.email);
     return res.json({ ok: true });
   } catch (error) {
@@ -2416,24 +2428,59 @@ router.post("/seo/trends", requirePermission("seo:read"), async (req, res, next)
   }
 });
 
+function isPrivateOrReservedIp(ip) {
+  const clean = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (clean.startsWith("::ffff:")) {
+    return isPrivateOrReservedIp(clean.slice(7));
+  }
+  const ver = net.isIP(clean);
+  if (ver === 4) {
+    const parts = clean.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (ver === 6) {
+    if (clean === "::" || clean === "::1") return true;
+    if (clean.startsWith("fc") || clean.startsWith("fd")) return true; // ULA fc00::/7
+    if (/^fe[89ab]/.test(clean)) return true; // link-local fe80::/10
+    return false;
+  }
+  return true;
+}
+
 function isSafePublicHttpsUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === "localhost" ||
-      host.endsWith(".local") ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^169\.254\./.test(host)
-    ) {
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== "443") return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host || !host.includes(".")) return false;
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
       return false;
     }
+    if (net.isIP(host) && isPrivateOrReservedIp(host)) return false;
     return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertPublicHttpsTarget(rawUrl) {
+  if (!isSafePublicHttpsUrl(rawUrl)) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+    if (net.isIP(host)) return !isPrivateOrReservedIp(host);
+    const resolved = await dns.lookup(host, { all: true });
+    if (!Array.isArray(resolved) || resolved.length === 0) return false;
+    return resolved.every((entry) => !isPrivateOrReservedIp(entry.address));
   } catch {
     return false;
   }
@@ -2450,7 +2497,7 @@ router.post("/seo/trigger-rebuild", requirePermission("seo:write"), async (req, 
         error: "No static deploy webhook URL configured in GEO settings.",
       });
     }
-    if (!isSafePublicHttpsUrl(webhookUrl)) {
+    if (!(await assertPublicHttpsTarget(webhookUrl))) {
       return res.status(400).json({
         ok: false,
         error: "Deploy webhook must be a valid public HTTPS URL.",
@@ -2459,6 +2506,7 @@ router.post("/seo/trigger-rebuild", requirePermission("seo:write"), async (req, 
 
     const resp = await fetch(webhookUrl, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ trigger: "eq14-admin-seo-sync", timestamp: new Date().toISOString() }),
       signal: AbortSignal.timeout(10000),

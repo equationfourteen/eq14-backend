@@ -400,7 +400,11 @@ export async function deleteDriveFile(fileId) {
   return { ok: res.ok, status: res.status };
 }
 
-export async function fetchDriveFileStream(fileId, rangeHeader = "") {
+const PUBLIC_MEDIA_ALLOWED_MIME_RE = /^(image\/(jpeg|jpg|png|webp|gif|avif)|video\/(mp4|webm|quicktime|ogg)|audio\/(mpeg|mp3|ogg|wav|webm|aac))$/i;
+const PRIVATE_BACKUP_NAME_RE = /(backup|\.json$|\.csv$|\.env|service[-_]?account|credentials)/i;
+
+export async function fetchDriveFileStream(fileId, rangeHeader = "", options = {}) {
+  const { publicOnly = true } = options;
   const cleanId = String(fileId || "").trim();
   if (!/^[A-Za-z0-9_-]{10,120}$/.test(cleanId)) {
     return { ok: false, status: 400, error: "Invalid Drive file ID." };
@@ -415,6 +419,14 @@ export async function fetchDriveFileStream(fileId, rangeHeader = "") {
     return { ok: false, status: metaRes.status, error: "Drive file not found." };
   }
   const meta = await metaRes.json();
+  const mimeType = String(meta.mimeType || "application/octet-stream").trim();
+  const fileName = String(meta.name || cleanId);
+
+  if (publicOnly) {
+    if (!PUBLIC_MEDIA_ALLOWED_MIME_RE.test(mimeType) || PRIVATE_BACKUP_NAME_RE.test(fileName)) {
+      return { ok: false, status: 403, error: "Requested Drive asset is not public media." };
+    }
+  }
 
   const mediaRes = await googleFetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
@@ -430,8 +442,8 @@ export async function fetchDriveFileStream(fileId, rangeHeader = "") {
   return {
     ok: true,
     buffer: Buffer.from(arrayBuf),
-    fileName: String(meta.name || cleanId),
-    mimeType: String(meta.mimeType || "application/octet-stream"),
+    fileName,
+    mimeType,
     status: mediaRes.status,
     contentRange: mediaRes.headers.get("content-range") || "",
     totalSize: Number(meta.size || 0),

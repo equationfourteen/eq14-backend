@@ -1,7 +1,12 @@
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
-import { authenticateAdminUser, requireAdmin, signAdminToken } from "../middleware/auth.js";
+import {
+  authenticateAdminUser,
+  requireAdmin,
+  revokeAdminToken,
+  signAdminToken,
+} from "../middleware/auth.js";
 import { appendAuditEntry, ensureDatabaseReady } from "../config/db.js";
 
 const router = Router();
@@ -103,7 +108,7 @@ const ipLoginLimiter = rateLimit({
   windowMs: LOGIN_WINDOW_MS,
   max: LOGIN_MAX_FAILED_PER_IP,
   skipSuccessfulRequests: true,
-  standardHeaders: "draft-7",
+  standardHeaders: false,
   legacyHeaders: false,
   handler: (req, res) => {
     const resetTime = req.rateLimit?.resetTime instanceof Date
@@ -114,11 +119,7 @@ const ipLoginLimiter = rateLimit({
     return res.status(429).json({
       ok: false,
       code: "RATE_LIMITED",
-      error: `Too many failed login attempts from this network. Try again in ${formatWaitDuration(retryAfterSeconds)}.`,
-      retryAfterSeconds,
-      lockedUntil: new Date(Date.now() + retryAfterSeconds * 1000).toISOString(),
-      remainingAttempts: 0,
-      maxAttempts: LOGIN_MAX_FAILED_PER_ACCOUNT,
+      error: `Too many failed login attempts. Try again in ${formatWaitDuration(retryAfterSeconds)}.`,
     });
   },
 });
@@ -151,10 +152,6 @@ router.post("/login", ipLoginLimiter, async (req, res, next) => {
         ok: false,
         code: "RATE_LIMITED",
         error: `Too many failed login attempts. Try again in ${formatWaitDuration(lockState.retryAfterSeconds)}.`,
-        retryAfterSeconds: lockState.retryAfterSeconds,
-        lockedUntil: lockState.lockedUntil,
-        remainingAttempts: 0,
-        maxAttempts: LOGIN_MAX_FAILED_PER_ACCOUNT,
       });
     }
 
@@ -167,18 +164,12 @@ router.post("/login", ipLoginLimiter, async (req, res, next) => {
           return res.status(429).json({
             ok: false,
             code: "RATE_LIMITED",
-            error: `Too many failed login attempts. Login temporarily locked for ${formatWaitDuration(failure.retryAfterSeconds)}.`,
-            retryAfterSeconds: failure.retryAfterSeconds,
-            lockedUntil: failure.lockedUntil,
-            remainingAttempts: 0,
-            maxAttempts: LOGIN_MAX_FAILED_PER_ACCOUNT,
+            error: `Too many failed login attempts. Try again in ${formatWaitDuration(failure.retryAfterSeconds)}.`,
           });
         }
         return res.status(401).json({
           ok: false,
           error: result.error,
-          remainingAttempts: failure.remainingAttempts,
-          maxAttempts: LOGIN_MAX_FAILED_PER_ACCOUNT,
         });
       }
       return res.status(result.status).json({ ok: false, error: result.error });
@@ -208,6 +199,11 @@ router.post("/login", ipLoginLimiter, async (req, res, next) => {
 
 router.get("/me", meLimiter, requireAdmin, (req, res) => {
   res.json({ ok: true, user: req.adminUser });
+});
+
+router.post("/logout", requireAdmin, (req, res) => {
+  revokeAdminToken(req.adminTokenDecoded);
+  return res.json({ ok: true });
 });
 
 export default router;
