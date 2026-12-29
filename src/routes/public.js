@@ -448,9 +448,39 @@ router.post(
   }
 );
 
+// Sequential background queue for public inquiry submissions so the HTTP
+// response returns immediately (202 Accepted) while Google Sheets writes
+// process reliably in the background with automatic retries.
+let publicInquiryQueue = Promise.resolve();
+
+function enqueuePublicInquiry(label, taskFn) {
+  publicInquiryQueue = publicInquiryQueue
+    .then(async () => {
+      const retryDelays = [1500, 4000];
+      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+        try {
+          await taskFn();
+          return;
+        } catch (err) {
+          if (attempt < retryDelays.length) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            continue;
+          }
+          console.error(`[public-inquiry-queue] Failed after retries (${label}):`, err?.message || err);
+        }
+      }
+    })
+    .catch((err) => {
+      console.error(`[public-inquiry-queue] Unexpected error (${label}):`, err?.message || err);
+    });
+}
+
 router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
   try {
-    if (typeof req.body?.companyWebsite === "string" && req.body.companyWebsite.trim()) {
+    if (
+      (typeof req.body?.companyWebsite === "string" && req.body.companyWebsite.trim()) ||
+      (typeof req.body?.eq_hp_trap === "string" && req.body.eq_hp_trap.trim())
+    ) {
       return res.status(200).json({ ok: true, id: "IGNORED" });
     }
 
@@ -458,120 +488,131 @@ router.post("/inquiries", inquiryLimiter, async (req, res, next) => {
       typeof req.body?.sessionId === "string" ? req.body.sessionId.trim().slice(0, 64) : "";
 
     const data = publicPayloadSchema.parse(req.body);
-    const pool = await ensureDatabaseReady();
 
     if (data.type === "general-contact") {
       const id = generateRecordId("MSG");
-      await createGeneralInquiry({
-        id,
-        fullName: data.fullName,
-        phone: data.phone,
-        email: data.email,
-        message: data.message,
+      enqueuePublicInquiry(id, async () => {
+        const pool = await ensureDatabaseReady();
+        await createGeneralInquiry({
+          id,
+          fullName: data.fullName,
+          phone: data.phone,
+          email: data.email,
+          message: data.message,
+        });
+        await linkVisitorLead(pool, sessionId, {
+          id,
+          leadType: "Contact",
+          fullName: data.fullName,
+          email: data.email,
+          phone: data.phone,
+          company: "",
+        });
+        await appendAuditEntry(pool, "Website Form", `Received contact message ${id}`, data.fullName);
       });
-      await linkVisitorLead(pool, sessionId, {
-        id,
-        leadType: "Contact",
-        fullName: data.fullName,
-        email: data.email,
-        phone: data.phone,
-        company: "",
-      });
-      await appendAuditEntry(pool, "Website Form", `Received contact message ${id}`, data.fullName);
-      return res.status(201).json({ ok: true, id });
+      return res.status(202).json({ ok: true, id, queued: true });
     }
 
     if (data.type === "industry-inquiry") {
       const id = generateRecordId("TRN");
-      await createTrainingInquiry({
-        id,
-        fullName: data.fullName,
-        company: data.company,
-        email: data.email,
-        phone: data.phone,
-        designation: data.designation,
-        industry: data.industry,
-        employees: data.employees,
-        trainingRequired: data.trainingRequired,
-        topics: data.topics,
-        trainingMode: data.trainingMode,
-        location: data.location,
-        expectedDate: data.expectedDate,
-        duration: data.duration,
-        message: data.message,
+      enqueuePublicInquiry(id, async () => {
+        const pool = await ensureDatabaseReady();
+        await createTrainingInquiry({
+          id,
+          fullName: data.fullName,
+          company: data.company,
+          email: data.email,
+          phone: data.phone,
+          designation: data.designation,
+          industry: data.industry,
+          employees: data.employees,
+          trainingRequired: data.trainingRequired,
+          topics: data.topics,
+          trainingMode: data.trainingMode,
+          location: data.location,
+          expectedDate: data.expectedDate,
+          duration: data.duration,
+          message: data.message,
+        });
+        await linkVisitorLead(pool, sessionId, {
+          id,
+          leadType: "Training",
+          fullName: data.fullName,
+          email: data.email,
+          phone: data.phone,
+          company: data.company,
+        });
+        await appendAuditEntry(pool, "Website Form", `Received training inquiry ${id}`, data.company);
       });
-      await linkVisitorLead(pool, sessionId, {
-        id,
-        leadType: "Training",
-        fullName: data.fullName,
-        email: data.email,
-        phone: data.phone,
-        company: data.company,
-      });
-      await appendAuditEntry(pool, "Website Form", `Received training inquiry ${id}`, data.company);
-      return res.status(201).json({ ok: true, id });
+      return res.status(202).json({ ok: true, id, queued: true });
     }
 
     if (data.type === "event-planning") {
       const id = generateRecordId("EVT");
-      await createEventInquiry({
-        id,
-        fullName: data.fullName,
-        company: data.company,
-        email: data.email,
-        phone: data.phone,
-        designation: data.designation,
-        eventType: data.eventType,
-        attendees: data.attendees,
-        preferredDate: data.preferredDate,
-        location: data.location,
-        duration: data.duration,
-        budgetRange: data.budgetRange,
-        message: data.message,
+      enqueuePublicInquiry(id, async () => {
+        const pool = await ensureDatabaseReady();
+        await createEventInquiry({
+          id,
+          fullName: data.fullName,
+          company: data.company,
+          email: data.email,
+          phone: data.phone,
+          designation: data.designation,
+          eventType: data.eventType,
+          attendees: data.attendees,
+          preferredDate: data.preferredDate,
+          location: data.location,
+          duration: data.duration,
+          budgetRange: data.budgetRange,
+          message: data.message,
+        });
+        await linkVisitorLead(pool, sessionId, {
+          id,
+          leadType: "Event",
+          fullName: data.fullName,
+          email: data.email,
+          phone: data.phone,
+          company: data.company,
+        });
+        await appendAuditEntry(pool, "Website Form", `Received event request ${id}`, data.company);
       });
-      await linkVisitorLead(pool, sessionId, {
-        id,
-        leadType: "Event",
-        fullName: data.fullName,
-        email: data.email,
-        phone: data.phone,
-        company: data.company,
-      });
-      await appendAuditEntry(pool, "Website Form", `Received event request ${id}`, data.company);
-      return res.status(201).json({ ok: true, id });
+      return res.status(202).json({ ok: true, id, queued: true });
     }
 
     const id = generateRecordId("FAC");
-    await createResourceApplication({
-      id,
-      fullName: data.fullName,
-      email: data.email,
-      mobile: data.mobile,
-      currentLocation: data.currentLocation,
-      currentDesignation: data.currentDesignation,
-      currentOrganization: data.currentOrganization,
-      totalExperience: data.totalExperience,
-      trainingExperience: data.trainingExperience,
-      expertise: data.expertise,
-      topics: data.topics,
-      industries: data.industries,
-      engagementType: data.engagementType,
-      trainingMode: data.trainingMode,
-      availability: data.availability,
-      linkedin: data.linkedin,
-      resumeFileName: data.resumeFileName,
-      bio: data.bio,
+    enqueuePublicInquiry(id, async () => {
+      const pool = await ensureDatabaseReady();
+      await createResourceApplication({
+        id,
+        fullName: data.fullName,
+        email: data.email,
+        mobile: data.mobile,
+        currentLocation: data.currentLocation,
+        currentDesignation: data.currentDesignation,
+        currentOrganization: data.currentOrganization,
+        totalExperience: data.totalExperience,
+        trainingExperience: data.trainingExperience,
+        expertise: data.expertise,
+        topics: data.topics,
+        industries: data.industries,
+        engagementType: data.engagementType,
+        trainingMode: data.trainingMode,
+        availability: data.availability,
+        linkedin: data.linkedin,
+        resumeFileName: data.resumeFileName,
+        bio: data.bio,
+      });
+      await linkVisitorLead(pool, sessionId, {
+        id,
+        leadType: "Faculty",
+        fullName: data.fullName,
+        email: data.email,
+        phone: data.mobile,
+        company: data.currentOrganization || data.currentDesignation,
+      });
+      await appendAuditEntry(pool, "Website Form", `Received faculty application ${id}`, data.fullName);
     });
-    await linkVisitorLead(pool, sessionId, {
-      id,
-      leadType: "Faculty",
-      fullName: data.fullName,
-      email: data.email,
-      phone: data.mobile,
-      company: data.currentOrganization || data.currentDesignation,
-    });
-    await appendAuditEntry(pool, "Website Form", `Received faculty application ${id}`, data.fullName);
-    return res.status(201).json({ ok: true, id });
+    return res.status(202).json({ ok: true, id, queued: true });
   } catch (error) {
     if (error instanceof z.ZodError) {
       return res.status(400).json({

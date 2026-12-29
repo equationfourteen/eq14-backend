@@ -43,6 +43,8 @@ const configuredOrigins = (
 const allowedOrigins = [
   ...new Set([
     ...configuredOrigins,
+    "https://equation14.com",
+    "https://www.equation14.com",
     "https://admin.equation14.com",
     "https://www.admin.equation14.com",
   ]),
