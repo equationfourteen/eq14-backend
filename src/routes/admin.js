@@ -698,6 +698,7 @@ router.post(
         });
       }
 
+      clearDriveLibraryCache();
       await appendAuditEntry(pool, actor, "Uploaded Docs cover image", uploaded.file.name);
       return res.status(201).json({
         ok: true,
@@ -915,6 +916,7 @@ router.post(
           quotaExceeded: Boolean(uploaded?.quotaExceeded),
         });
       }
+      clearDriveLibraryCache();
       await appendAuditEntry(
         pool,
         req.adminUser?.email || "Admin Desk",
@@ -1038,10 +1040,18 @@ const AVATAR_MIME_EXTENSIONS = {
   "image/avif": "avif",
 };
 
-const avatarUploadSchema = z.object({
-  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/avif"]),
-  dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
-});
+const avatarUploadSchema = z.union([
+  z.object({
+    avatarUrl: z
+      .string()
+      .trim()
+      .regex(/^\/api\/public\/media\/[A-Za-z0-9_-]{10,120}$/, "Invalid Drive media URL."),
+  }),
+  z.object({
+    mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/avif"]),
+    dataBase64: z.string().trim().min(4).max(20 * 1024 * 1024),
+  }),
+]);
 
 function driveFileIdFromAvatarUrl(avatarUrl) {
   const match = String(avatarUrl || "").match(/\/api\/public\/media\/([A-Za-z0-9_-]{10,120})/);
@@ -1051,6 +1061,16 @@ function driveFileIdFromAvatarUrl(avatarUrl) {
 router.post("/profile/avatar", express.json({ limit: "24mb" }), async (req, res, next) => {
   try {
     const body = avatarUploadSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+    const userId = String(req.adminUser?.id || "USR-ROOT");
+
+    if ("avatarUrl" in body) {
+      await updateAdminUserRow(userId, { avatar_url: body.avatarUrl });
+      await appendAuditEntry(pool, actor, "Selected profile photo from Drive", actor);
+      return res.status(200).json({ ok: true, avatarUrl: body.avatarUrl });
+    }
+
     const rawBase64 = body.dataBase64.includes(",")
       ? body.dataBase64.split(",").pop() || ""
       : body.dataBase64;
@@ -1059,9 +1079,6 @@ router.post("/profile/avatar", express.json({ limit: "24mb" }), async (req, res,
       return res.status(400).json({ ok: false, error: "Photo must be between 1 byte and 12 MB." });
     }
 
-    const pool = await ensureDatabaseReady();
-    const actor = req.adminUser?.email || "Admin Desk";
-    const userId = String(req.adminUser?.id || "USR-ROOT");
     const previous = await findAdminUserById(pool, userId);
     const extension = AVATAR_MIME_EXTENSIONS[body.mimeType] || "jpg";
     const fileName = `avatar-${userId}-${Date.now()}.${extension}`;
@@ -1079,6 +1096,7 @@ router.post("/profile/avatar", express.json({ limit: "24mb" }), async (req, res,
       });
     }
 
+    clearDriveLibraryCache();
     const avatarUrl = uploaded.file.proxyUrl;
     await updateAdminUserRow(userId, { avatar_url: avatarUrl });
     await appendAuditEntry(pool, actor, "Updated profile photo", actor);
@@ -1313,6 +1331,49 @@ router.delete("/users/:id", requirePermission("iam:manage"), async (req, res, ne
 // GOOGLE DRIVE STORAGE & SNAPSHOT BACKUPS
 // =========================================================================
 
+const DRIVE_LIBRARY_CACHE_TTL_MS = 30 * 1000;
+let driveLibraryCache = null;
+
+function clearDriveLibraryCache() {
+  driveLibraryCache = null;
+}
+
+router.get("/media/library", async (req, res, next) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    const force = req.query.fresh === "1";
+    const now = Date.now();
+    if (!force && driveLibraryCache && now - driveLibraryCache.fetchedAt < DRIVE_LIBRARY_CACHE_TTL_MS) {
+      return res.json({
+        ok: true,
+        connected: driveLibraryCache.connected,
+        files: driveLibraryCache.files,
+      });
+    }
+    const drive = await inspectDriveStorage();
+    const rawFiles = Array.isArray(drive?.files) ? drive.files : [];
+    const mediaFiles = rawFiles.filter((f) => {
+      const mime = String(f.mimeType || "").toLowerCase();
+      const folder = String(f.folderPath || "").toUpperCase();
+      if (folder.includes("BACKUPS")) return false;
+      return (mime.startsWith("image/") && mime !== "image/svg+xml") || mime.startsWith("video/");
+    });
+    driveLibraryCache = {
+      fetchedAt: now,
+      connected: Boolean(drive?.connected),
+      files: mediaFiles,
+    };
+    return res.json({
+      ok: Boolean(drive?.ok),
+      connected: Boolean(drive?.connected),
+      files: mediaFiles,
+      ...(drive?.error ? { error: drive.error } : {}),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.get("/storage/drive", requirePermission("settings:read"), async (_req, res, next) => {
   try {
     const authMeta = getGoogleAuthMetadata();
@@ -1421,6 +1482,7 @@ router.post(
         });
       }
 
+      clearDriveLibraryCache();
       await appendAuditEntry(pool, actor, "Uploaded file to Google Drive", uploaded.file.name);
       return res.status(201).json({
         ok: true,
@@ -1442,6 +1504,7 @@ router.delete("/storage/files/:fileId", requirePermission("settings:write"), asy
     if (!deleted.ok) {
       return res.status(deleted.status).json({ ok: false, error: "Failed to remove Google Drive file." });
     }
+    clearDriveLibraryCache();
     await appendAuditEntry(pool, actor, "Removed Google Drive file", fileId);
     return res.json({ ok: true });
   } catch (error) {
