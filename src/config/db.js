@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { DEFAULT_SEO_CONFIG, DEFAULT_SETTINGS, DEFAULT_SITE_CONTENT } from "./defaults.js";
 import { hashPassword, hasUserPermission, normalizePermissions } from "./permissions.js";
 import { getGoogleAuthMetadata } from "./googleAuth.js";
+import { normalizeImapHostInput, normalizeSmtpHost } from "./imapReader.js";
 import {
   decodeChunkedPayload,
   deleteSingleTabRowByKey,
@@ -149,6 +150,7 @@ async function seedDefaultsIfNeeded() {
       rate_limit_seconds: String(DEFAULT_SETTINGS.rateLimitSeconds),
       maintenance_banner: DEFAULT_SETTINGS.maintenanceBanner ? "1" : "0",
       maintenance_message: DEFAULT_SETTINGS.maintenanceMessage,
+      email_config: "",
     });
   }
 
@@ -848,7 +850,121 @@ export async function saveSiteContentSections(sectionsObj) {
   }
 }
 
+export function parseEmailConfig(rawValue, includeSecrets = true) {
+  const str = String(rawValue ?? "").trim();
+  if (!str) return undefined;
+  try {
+    const parsed = JSON.parse(str);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const mode = parsed.mode === "oauth" ? "oauth" : "smtp";
+    const rate = Number(parsed.rateLimitSeconds);
+    const rateLimitSeconds =
+      Number.isFinite(rate) && rate >= 1 && rate <= 60 ? Math.round(rate) : 20;
+
+    const smtpRaw = parsed.smtp && typeof parsed.smtp === "object" ? parsed.smtp : undefined;
+    const oauthRaw = parsed.oauth && typeof parsed.oauth === "object" ? parsed.oauth : undefined;
+
+    return {
+      mode,
+      rateLimitSeconds,
+      ...(smtpRaw
+        ? {
+            smtp: {
+              host: normalizeSmtpHost(smtpRaw.host || ""),
+              port: Number(smtpRaw.port || 465),
+              secure: smtpRaw.secure !== false,
+              username: String(smtpRaw.username || ""),
+              password: includeSecrets ? String(smtpRaw.password || "") : "",
+              fromName: String(smtpRaw.fromName || ""),
+              fromEmail: String(smtpRaw.fromEmail || ""),
+              imapHost: normalizeImapHostInput(smtpRaw.imapHost || ""),
+              imapPort: Number(smtpRaw.imapPort || 993),
+            },
+          }
+        : {}),
+      ...(oauthRaw
+        ? {
+            oauth: {
+              provider:
+                oauthRaw.provider === "google" || oauthRaw.provider === "other"
+                  ? oauthRaw.provider
+                  : "zoho",
+              clientId: String(oauthRaw.clientId || ""),
+              clientSecret: includeSecrets ? String(oauthRaw.clientSecret || "") : "",
+              redirectUri: String(oauthRaw.redirectUri || ""),
+              refreshToken: includeSecrets ? String(oauthRaw.refreshToken || "") : "",
+              fromEmail: String(oauthRaw.fromEmail || ""),
+              fromName: String(oauthRaw.fromName || ""),
+            },
+          }
+        : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function getStoredEmailConfig() {
+  const settingsRow = getCachedRows("admin_settings")[0] || null;
+  const emailConfig = settingsRow ? parseEmailConfig(settingsRow.email_config, true) : undefined;
+  return {
+    contactEmail: String(settingsRow?.contact_email || DEFAULT_SETTINGS.contactEmail),
+    emailConfig,
+  };
+}
+
 export async function saveAdminSettings(body) {
+  const existingRow = getCachedRows("admin_settings")[0] || null;
+  const existingConfig = parseEmailConfig(existingRow?.email_config, true);
+
+  let serializedEmailConfig = existingRow?.email_config ? String(existingRow.email_config) : "";
+  if (body.emailConfig !== undefined) {
+    const incoming = body.emailConfig || {};
+    const merged = {
+      mode: incoming.mode === "oauth" ? "oauth" : "smtp",
+      rateLimitSeconds:
+        Number.isFinite(Number(incoming.rateLimitSeconds))
+          ? Math.max(1, Math.min(60, Math.round(Number(incoming.rateLimitSeconds))))
+          : existingConfig?.rateLimitSeconds ?? 20,
+      smtp: incoming.smtp
+        ? {
+            host: normalizeSmtpHost(incoming.smtp.host ?? existingConfig?.smtp?.host ?? ""),
+            port: Number(incoming.smtp.port ?? existingConfig?.smtp?.port ?? 465),
+            secure: incoming.smtp.secure !== false,
+            username: String(incoming.smtp.username ?? existingConfig?.smtp?.username ?? "").trim(),
+            password:
+              incoming.smtp.password !== undefined
+                ? String(incoming.smtp.password)
+                : String(existingConfig?.smtp?.password ?? ""),
+            fromName: String(incoming.smtp.fromName ?? existingConfig?.smtp?.fromName ?? "").trim(),
+            fromEmail: String(incoming.smtp.fromEmail ?? existingConfig?.smtp?.fromEmail ?? "").trim(),
+            imapHost: normalizeImapHostInput(
+              incoming.smtp.imapHost ?? existingConfig?.smtp?.imapHost ?? ""
+            ),
+            imapPort: Number(incoming.smtp.imapPort ?? existingConfig?.smtp?.imapPort ?? 993),
+          }
+        : existingConfig?.smtp,
+      oauth: incoming.oauth
+        ? {
+            provider: incoming.oauth.provider || existingConfig?.oauth?.provider || "zoho",
+            clientId: String(incoming.oauth.clientId ?? existingConfig?.oauth?.clientId ?? "").trim(),
+            clientSecret:
+              incoming.oauth.clientSecret !== undefined
+                ? String(incoming.oauth.clientSecret)
+                : String(existingConfig?.oauth?.clientSecret ?? ""),
+            redirectUri: String(incoming.oauth.redirectUri ?? existingConfig?.oauth?.redirectUri ?? "").trim(),
+            refreshToken:
+              incoming.oauth.refreshToken !== undefined
+                ? String(incoming.oauth.refreshToken)
+                : String(existingConfig?.oauth?.refreshToken ?? ""),
+            fromEmail: String(incoming.oauth.fromEmail ?? existingConfig?.oauth?.fromEmail ?? "").trim(),
+            fromName: String(incoming.oauth.fromName ?? existingConfig?.oauth?.fromName ?? "").trim(),
+          }
+        : existingConfig?.oauth,
+    };
+    serializedEmailConfig = JSON.stringify(merged);
+  }
+
   await upsertTabRow("admin_settings", "id", {
     id: "1",
     contact_email: body.contactEmail,
@@ -857,6 +973,7 @@ export async function saveAdminSettings(body) {
     rate_limit_seconds: String(body.rateLimitSeconds),
     maintenance_banner: body.maintenanceBanner ? "1" : "0",
     maintenance_message: body.maintenanceMessage,
+    email_config: serializedEmailConfig,
   });
 }
 
@@ -1826,6 +1943,10 @@ export async function fetchAllAdminData(_store, currentUser = null) {
           rateLimitSeconds: Number(settingsRow.rate_limit_seconds || 10),
           maintenanceBanner: boolFlag(settingsRow.maintenance_banner),
           maintenanceMessage: String(settingsRow.maintenance_message),
+          emailConfig: parseEmailConfig(
+            settingsRow.email_config,
+            hasUserPermission(currentUser, "settings:write")
+          ),
         }
       : DEFAULT_SETTINGS,
     auditLog: auditRows.map((r) => ({
@@ -2030,6 +2151,195 @@ export async function getIamUserActivitySummary(userId) {
     },
     crmActions: crmActions.slice(0, 60),
   };
+}
+
+// =========================================================================
+// EMAIL QUEUE & AI DRAFT PERSISTENCE
+// =========================================================================
+
+function mapEmailQueueRow(r) {
+  return {
+    id: String(r.id),
+    recipientEmail: String(r.recipient_email || "").trim().toLowerCase(),
+    recipientName: String(r.recipient_name || ""),
+    company: String(r.company || ""),
+    contextSummary: String(r.context_summary || ""),
+    subject: String(r.subject || ""),
+    body: String(r.body || ""),
+    status: String(r.status || "queued"),
+    approved: boolFlag(r.approved),
+    sourceFile: String(r.source_file || ""),
+    aiEngine: String(r.ai_engine || "eq14-context-ai"),
+    error: String(r.error || ""),
+    createdAt: String(r.created_at || new Date().toISOString()),
+    sentAt: String(r.sent_at || ""),
+    createdBy: String(r.created_by || ""),
+  };
+}
+
+export function computeEmailQueueStats(items) {
+  let sent = 0;
+  let queued = 0;
+  let rejected = 0;
+  for (const item of items) {
+    if (item.status === "sent") sent += 1;
+    else if (item.status === "rejected" || item.status === "failed") rejected += 1;
+    else queued += 1;
+  }
+  return {
+    total: items.length,
+    sent,
+    queued,
+    rejected,
+    remaining: queued,
+  };
+}
+
+export function listEmailQueue() {
+  const rows = [...getCachedRows("email_queue")]
+    .reverse()
+    .map(mapEmailQueueRow);
+  return {
+    items: rows,
+    stats: computeEmailQueueStats(rows),
+  };
+}
+
+export async function insertEmailQueueItems(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const dbRows = items.map((item) => ({
+    id: item.id,
+    recipient_email: item.recipientEmail,
+    recipient_name: item.recipientName || "",
+    company: item.company || "",
+    context_summary: item.contextSummary || "",
+    subject: item.subject,
+    body: item.body,
+    status: item.status || "queued",
+    approved: item.approved ? "1" : "0",
+    source_file: item.sourceFile || "",
+    ai_engine: item.aiEngine || "eq14-context-ai",
+    error: item.error || "",
+    created_at: item.createdAt || new Date().toISOString(),
+    sent_at: item.sentAt || "",
+    created_by: item.createdBy || "",
+  }));
+  await insertManyTabRows("email_queue", dbRows);
+  return dbRows.map(mapEmailQueueRow);
+}
+
+export async function updateEmailQueueItem(id, patch, options = {}) {
+  const dbPatch = {};
+  if (patch.subject !== undefined) dbPatch.subject = String(patch.subject);
+  if (patch.body !== undefined) dbPatch.body = String(patch.body);
+  if (patch.status !== undefined) dbPatch.status = String(patch.status);
+  if (patch.approved !== undefined) dbPatch.approved = patch.approved ? "1" : "0";
+  if (patch.error !== undefined) dbPatch.error = String(patch.error || "");
+  if (patch.sentAt !== undefined) dbPatch.sent_at = String(patch.sentAt || "");
+  const updated = await updateTabRowByKey("email_queue", "id", id, dbPatch, options);
+  return updated ? mapEmailQueueRow(updated) : null;
+}
+
+export async function approveEmailQueueItems(ids) {
+  const allRows = getCachedRows("email_queue");
+  const targetSet = ids && ids.length > 0 ? new Set(ids.map((id) => String(id))) : null;
+  let updatedCount = 0;
+
+  const nextRows = allRows.map((row) => {
+    const isPending = row.status === "queued" || row.status === "failed";
+    if (!isPending) return row;
+    if (targetSet && !targetSet.has(String(row.id))) return row;
+    updatedCount += 1;
+    return {
+      ...row,
+      status: "queued",
+      approved: "1",
+      error: "",
+    };
+  });
+
+  if (updatedCount > 0) {
+    await replaceAllTabRows("email_queue", nextRows);
+  }
+  return updatedCount;
+}
+
+export async function rejectPendingEmailQueueItems(ids) {
+  const allRows = getCachedRows("email_queue");
+  const targetSet = ids && ids.length > 0 ? new Set(ids.map((id) => String(id))) : null;
+  let updatedCount = 0;
+
+  const nextRows = allRows.map((row) => {
+    if (row.status !== "queued") return row;
+    if (targetSet && !targetSet.has(String(row.id))) return row;
+    updatedCount += 1;
+    return {
+      ...row,
+      status: "rejected",
+      approved: "0",
+      error: "Rejected by operator before sending",
+    };
+  });
+
+  if (updatedCount > 0) {
+    await replaceAllTabRows("email_queue", nextRows);
+  }
+  return updatedCount;
+}
+
+export async function deleteEmailQueueItem(id) {
+  return deleteSingleTabRowByKey("email_queue", "id", id);
+}
+
+export async function clearEmailQueueHistory() {
+  return deleteTabRowsWhere(
+    "email_queue",
+    (r) => r.status === "sent" || r.status === "rejected" || r.status === "failed"
+  );
+}
+
+// =========================================================================
+// EMAIL TEMPLATES PERSISTENCE
+// =========================================================================
+
+function mapEmailTemplateRow(r) {
+  return {
+    id: String(r.id),
+    name: String(r.name || "Untitled Template"),
+    category: String(r.category || "Custom"),
+    subject: String(r.subject || ""),
+    htmlBody: String(r.html_body || ""),
+    accentColor: String(r.accent_color || "#0369a1"),
+    createdAt: String(r.created_at || new Date().toISOString()),
+    updatedAt: String(r.updated_at || r.created_at || new Date().toISOString()),
+    createdBy: String(r.created_by || ""),
+  };
+}
+
+export function listEmailTemplates() {
+  return [...getCachedRows("email_templates")]
+    .reverse()
+    .map(mapEmailTemplateRow);
+}
+
+export async function saveEmailTemplateRow(template) {
+  const now = new Date().toISOString();
+  const row = await upsertTabRow("email_templates", "id", {
+    id: template.id,
+    name: template.name,
+    category: template.category || "Custom",
+    subject: template.subject,
+    html_body: template.htmlBody,
+    accent_color: template.accentColor || "#0369a1",
+    created_at: template.createdAt || now,
+    updated_at: now,
+    created_by: template.createdBy || "",
+  });
+  return mapEmailTemplateRow(row);
+}
+
+export async function deleteEmailTemplateRow(id) {
+  return deleteSingleTabRowByKey("email_templates", "id", id);
 }
 
 export { exportFullDatabaseSnapshot };

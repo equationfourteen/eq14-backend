@@ -2,12 +2,15 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 import express, { Router } from "express";
+import nodemailer from "nodemailer";
 import { z } from "zod";
 import {
   appendAuditEntry,
+  approveEmailQueueItems,
   assignCrmLeadsBulk,
   canUserAccessCrmLead,
   clearAllVisitorTelemetry,
+  clearEmailQueueHistory,
   createAdminUserRow,
   createCatalogItemRow,
   createCrmLeadRow,
@@ -17,6 +20,8 @@ import {
   deleteCatalogItemRow,
   deleteCrmLeadRow,
   deleteDocsItemRow,
+  deleteEmailQueueItem,
+  deleteEmailTemplateRow,
   deleteSubmissionRow,
   deleteVisitorSessionById,
   ensureDatabaseReady,
@@ -30,8 +35,14 @@ import {
   getIamUserActivitySummary,
   getSeoConfig,
   getSiteBuilderConfig,
+  getStoredEmailConfig,
+  insertEmailQueueItems,
   listAdminUsers,
+  listEmailQueue,
+  listEmailTemplates,
+  rejectPendingEmailQueueItems,
   saveAdminSettings,
+  saveEmailTemplateRow,
   saveGa4Insights,
   saveGscInsights,
   saveSeoConfig,
@@ -41,9 +52,17 @@ import {
   updateCatalogItemRow,
   updateCrmLeadRow,
   updateDocsItemRow,
+  updateEmailQueueItem,
   updateSubmissionRow,
   upsertKeywordMetrics,
 } from "../config/db.js";
+import { generatePersonalizedDrafts } from "../config/aiMailDrafter.js";
+import {
+  fetchImapInboxMessages,
+  inferImapHost,
+  normalizeImapHostInput,
+  normalizeSmtpHost,
+} from "../config/imapReader.js";
 import {
   getAnalyticsAccessToken,
   getGoogleAuthMetadata,
@@ -960,6 +979,35 @@ router.post("/site-builder/rebuild", requirePermission("content:write"), async (
   }
 });
 
+const emailConfigSchema = z.object({
+  mode: z.enum(["smtp", "oauth"]).default("smtp"),
+  rateLimitSeconds: z.number().int().min(1).max(60).optional(),
+  smtp: z
+    .object({
+      host: z.string().trim().max(254).optional(),
+      port: z.number().int().min(1).max(65535).optional(),
+      secure: z.boolean().default(true),
+      username: z.string().trim().max(254).optional(),
+      password: z.string().max(500).optional(),
+      fromName: z.string().trim().max(120).optional(),
+      fromEmail: z.string().trim().max(254).optional(),
+      imapHost: z.string().trim().max(254).optional(),
+      imapPort: z.number().int().min(1).max(65535).optional(),
+    })
+    .optional(),
+  oauth: z
+    .object({
+      clientId: z.string().trim().max(300).optional(),
+      clientSecret: z.string().trim().max(500).optional(),
+      redirectUri: z.string().trim().max(500).optional(),
+      refreshToken: z.string().trim().max(1200).optional(),
+      provider: z.enum(["zoho", "google", "other"]).default("zoho"),
+      fromEmail: z.string().trim().max(254).optional(),
+      fromName: z.string().trim().max(120).optional(),
+    })
+    .optional(),
+});
+
 const settingsSchema = z.object({
   contactEmail: z.string().trim().email().max(254),
   webhookEndpoint: z.string().trim().max(500),
@@ -967,6 +1015,7 @@ const settingsSchema = z.object({
   rateLimitSeconds: z.number().int().min(3).max(120),
   maintenanceBanner: z.boolean(),
   maintenanceMessage: z.string().trim().max(500),
+  emailConfig: emailConfigSchema.optional(),
 });
 
 router.put("/settings", requirePermission("settings:write"), async (req, res, next) => {
@@ -982,6 +1031,1321 @@ router.put("/settings", requirePermission("settings:write"), async (req, res, ne
     return next(error);
   }
 });
+
+// =========================================================================
+// EMAIL SENDING (SMTP + OAuth2 with Background Queue for Large Batches)
+// =========================================================================
+
+const emailAttachmentSchema = z.object({
+  filename: z.string().trim().min(1).max(160),
+  contentBase64: z.string().trim().min(1).max(11_000_000),
+  contentType: z.string().trim().max(120).optional().default("application/octet-stream"),
+});
+
+const recipientVariableSchema = z.object({
+  name: z.string().trim().max(120).optional().default(""),
+  company: z.string().trim().max(140).optional().default(""),
+  role: z.string().trim().max(100).optional().default(""),
+});
+
+const emailSendSchema = z.object({
+  mode: z.enum(["single", "bulk"]),
+  config: emailConfigSchema.optional(),
+  recipientEmails: z
+    .array(z.string().trim().email().max(254))
+    .min(1, "At least one valid recipient email is required")
+    .max(500, "Maximum 500 recipients per batch"),
+  subject: z.string().trim().min(1, "Subject is required").max(200),
+  body: z.string().trim().min(1, "Email body is required").max(150000),
+  leadIds: z.array(z.string().trim().min(1).max(80)).max(500).optional().default([]),
+  sendRatePerMinute: z.number().int().min(1).max(60).optional(),
+  attachments: z.array(emailAttachmentSchema).max(5, "Maximum 5 attachments per email").optional().default([]),
+  recipientVariables: z.record(z.string(), recipientVariableSchema).optional(),
+});
+
+const emailJobs = new Map();
+const MAX_EMAIL_JOBS = 40;
+
+const queueItemAttachments = new Map();
+const MAX_QUEUE_ATTACHMENT_ITEMS = 500;
+
+function registerQueueItemAttachments(ids, attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return;
+  for (const id of ids) {
+    if (queueItemAttachments.size >= MAX_QUEUE_ATTACHMENT_ITEMS) {
+      const oldestKey = queueItemAttachments.keys().next().value;
+      if (oldestKey) queueItemAttachments.delete(oldestKey);
+    }
+    queueItemAttachments.set(String(id), attachments);
+  }
+}
+
+function escapeHtmlValue(val) {
+  return String(val || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function applyMailMergeTags(template, email, vars = {}, escapeHtml = false) {
+  const cleanEmail = String(email || "").trim();
+  const rawName = String(vars?.name || "").trim();
+  const fallbackName = cleanEmail.split("@")[0]?.replace(/[._-]+/g, " ") || "there";
+  const resolvedName = rawName || fallbackName;
+  const firstName = resolvedName.split(/\s+/)[0] || resolvedName;
+  const company = String(vars?.company || "").trim() || "your team";
+  const role = String(vars?.role || "").trim();
+
+  const formatVal = (val) => (escapeHtml ? escapeHtmlValue(val) : val);
+
+  return String(template || "").replace(
+    /\{\{\s*(name|first_name|company|email|role)\s*\}\}/gi,
+    (_match, key) => {
+      switch (String(key).toLowerCase()) {
+        case "name":
+          return formatVal(resolvedName);
+        case "first_name":
+          return formatVal(firstName);
+        case "company":
+          return formatVal(company);
+        case "email":
+          return formatVal(cleanEmail);
+        case "role":
+          return formatVal(role);
+        default:
+          return "";
+      }
+    }
+  );
+}
+
+function stripHeaderNewlines(value) {
+  return String(value || "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function isLikelyHtml(text) {
+  return /<[a-z][\w:-]*(?:\s|>)/i.test(String(text || ""));
+}
+
+function formatFromAddress(fromName, fromEmail) {
+  const cleanName = stripHeaderNewlines(fromName || "EQ14").replace(/"/g, "");
+  const cleanEmail = stripHeaderNewlines(fromEmail || "connect@equation14.com");
+  return `"${cleanName}" <${cleanEmail}>`;
+}
+
+function mergeEmailConfig(submitted, stored, fallbackContactEmail) {
+  const mode = submitted?.mode || stored?.mode || "smtp";
+  const mergedSmtp = {
+    host: normalizeSmtpHost(submitted?.smtp?.host || stored?.smtp?.host || "smtp.zoho.com"),
+    port: Number(submitted?.smtp?.port || stored?.smtp?.port || 465),
+    secure: submitted?.smtp?.secure !== undefined
+      ? submitted.smtp.secure !== false
+      : stored?.smtp?.secure !== false,
+    username: stripHeaderNewlines(submitted?.smtp?.username || stored?.smtp?.username || ""),
+    password: String(submitted?.smtp?.password || stored?.smtp?.password || ""),
+    fromName: stripHeaderNewlines(submitted?.smtp?.fromName || stored?.smtp?.fromName || "EQ14"),
+    fromEmail: stripHeaderNewlines(
+      submitted?.smtp?.fromEmail ||
+        stored?.smtp?.fromEmail ||
+        submitted?.smtp?.username ||
+        stored?.smtp?.username ||
+        fallbackContactEmail ||
+        "connect@equation14.com"
+    ),
+    imapHost: normalizeImapHostInput(
+      submitted?.smtp?.imapHost || stored?.smtp?.imapHost || ""
+    ),
+    imapPort: Number(submitted?.smtp?.imapPort || stored?.smtp?.imapPort || 993),
+  };
+
+  const mergedOauth = {
+    provider: submitted?.oauth?.provider || stored?.oauth?.provider || "zoho",
+    clientId: stripHeaderNewlines(submitted?.oauth?.clientId || stored?.oauth?.clientId || ""),
+    clientSecret: stripHeaderNewlines(submitted?.oauth?.clientSecret || stored?.oauth?.clientSecret || ""),
+    redirectUri: stripHeaderNewlines(submitted?.oauth?.redirectUri || stored?.oauth?.redirectUri || ""),
+    refreshToken: stripHeaderNewlines(submitted?.oauth?.refreshToken || stored?.oauth?.refreshToken || ""),
+    fromName: stripHeaderNewlines(submitted?.oauth?.fromName || stored?.oauth?.fromName || "EQ14"),
+    fromEmail: stripHeaderNewlines(
+      submitted?.oauth?.fromEmail ||
+        stored?.oauth?.fromEmail ||
+        stored?.smtp?.username ||
+        fallbackContactEmail ||
+        "connect@equation14.com"
+    ),
+  };
+
+  const rateLimitSeconds =
+    submitted?.rateLimitSeconds ?? stored?.rateLimitSeconds ?? 20;
+
+  return {
+    mode,
+    rateLimitSeconds,
+    smtp: mergedSmtp,
+    oauth: mergedOauth,
+  };
+}
+
+async function exchangeGoogleOauthToken(oauth) {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: oauth.clientId,
+      client_secret: oauth.clientSecret,
+      refresh_token: oauth.refreshToken,
+      grant_type: "refresh_token",
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    throw new Error(data.error_description || data.error || `Google OAuth failed (${res.status})`);
+  }
+  return String(data.access_token);
+}
+
+async function exchangeZohoOauthToken(oauth) {
+  const endpoints = [
+    "https://accounts.zoho.in/oauth/v2/token",
+    "https://accounts.zoho.com/oauth/v2/token",
+  ];
+  let lastErr = "Zoho OAuth token exchange failed";
+  for (const url of endpoints) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: oauth.clientId,
+        client_secret: oauth.clientSecret,
+        refresh_token: oauth.refreshToken,
+        grant_type: "refresh_token",
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.access_token) {
+      return {
+        accessToken: String(data.access_token),
+        region: url.includes(".zoho.in") ? "in" : "com",
+      };
+    }
+    lastErr = String(data.error || data.error_description || `HTTP ${res.status}`);
+  }
+  throw new Error(lastErr);
+}
+
+function chunkBase64Lines(base64Str) {
+  return String(base64Str || "")
+    .replace(/\s+/g, "")
+    .replace(/(.{76})/g, "$1\r\n");
+}
+
+function buildMimeMessage({ from, to, subject, body, attachments = [] }) {
+  const cleanSubject = stripHeaderNewlines(subject);
+  const html = isLikelyHtml(body);
+  const contentType = html
+    ? "text/html; charset=UTF-8"
+    : "text/plain; charset=UTF-8";
+
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    const headers = [
+      `From: ${from}`,
+      `To: ${stripHeaderNewlines(to)}`,
+      `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, "utf8").toString("base64")}?=`,
+      "MIME-Version: 1.0",
+      `Content-Type: ${contentType}`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      chunkBase64Lines(Buffer.from(String(body || ""), "utf8").toString("base64")),
+    ];
+    return Buffer.from(headers.join("\r\n"), "utf8").toString("base64url");
+  }
+
+  const boundary = `eq14_mix_${crypto.randomBytes(10).toString("hex")}`;
+  const parts = [
+    `From: ${from}`,
+    `To: ${stripHeaderNewlines(to)}`,
+    `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, "utf8").toString("base64")}?=`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    `Content-Type: ${contentType}`,
+    "Content-Transfer-Encoding: base64",
+    "",
+    chunkBase64Lines(Buffer.from(String(body || ""), "utf8").toString("base64")),
+  ];
+
+  for (const att of attachments) {
+    const safeFilename = stripHeaderNewlines(att.filename || "attachment").replace(/"/g, "");
+    const mimeType = stripHeaderNewlines(att.contentType || "application/octet-stream");
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${mimeType}; name="${safeFilename}"`,
+      `Content-Disposition: attachment; filename="${safeFilename}"`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      chunkBase64Lines(att.contentBase64)
+    );
+  }
+
+  parts.push(`--${boundary}--`, "");
+  return Buffer.from(parts.join("\r\n"), "utf8").toString("base64url");
+}
+
+async function sendSingleViaGmailApi({ accessToken, from, to, subject, body, attachments = [] }) {
+  const raw = buildMimeMessage({ from, to, subject, body, attachments });
+  const res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ raw }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Gmail API send failed (${res.status})`);
+  }
+}
+
+function mapNodemailerAttachments(attachments = []) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined;
+  return attachments.map((att) => ({
+    filename: stripHeaderNewlines(att.filename || "attachment"),
+    content: Buffer.from(String(att.contentBase64 || ""), "base64"),
+    contentType: stripHeaderNewlines(att.contentType || "application/octet-stream"),
+  }));
+}
+
+async function createMailTransportForConfig(mergedConfig) {
+  if (mergedConfig.mode === "smtp") {
+    const smtp = mergedConfig.smtp;
+    const resolvedHost = normalizeSmtpHost(smtp.host);
+    if (!resolvedHost || !smtp.username || !smtp.password) {
+      throw new Error("SMTP configuration is incomplete (host, username, and password are required).");
+    }
+    const portNum = Number(smtp.port || 465);
+    const effectiveSecure =
+      portNum === 465
+        ? true
+        : portNum === 587 || portNum === 25 || portNum === 2525
+          ? false
+          : smtp.secure !== false;
+
+    const transporter = nodemailer.createTransport({
+      pool: true,
+      maxConnections: 3,
+      host: resolvedHost,
+      port: portNum,
+      secure: effectiveSecure,
+      auth: {
+        user: smtp.username,
+        pass: smtp.password,
+      },
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
+    });
+    const from = formatFromAddress(smtp.fromName, smtp.fromEmail || smtp.username);
+    return {
+      verify: () => transporter.verify(),
+      sendOne: async (to, subject, body, attachments = []) => {
+        const html = isLikelyHtml(body);
+        await transporter.sendMail({
+          from,
+          to: stripHeaderNewlines(to),
+          subject: stripHeaderNewlines(subject),
+          text: html ? String(body).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : body,
+          html: html ? body : undefined,
+          attachments: mapNodemailerAttachments(attachments),
+        });
+      },
+      close: () => transporter.close(),
+    };
+  }
+
+  // OAuth mode
+  const oauth = mergedConfig.oauth;
+  if (!oauth.clientId || !oauth.clientSecret || !oauth.refreshToken) {
+    throw new Error("OAuth configuration is incomplete (Client ID, Client Secret, and Refresh Token are required).");
+  }
+  const from = formatFromAddress(oauth.fromName, oauth.fromEmail);
+
+  if (oauth.provider === "google") {
+    const accessToken = await exchangeGoogleOauthToken(oauth);
+    return {
+      verify: async () => true,
+      sendOne: (to, subject, body, attachments = []) =>
+        sendSingleViaGmailApi({ accessToken, from, to, subject, body, attachments }),
+      close: () => {},
+    };
+  }
+
+  if (oauth.provider === "zoho") {
+    const { accessToken, region } = await exchangeZohoOauthToken(oauth);
+    const smtpHost = region === "in" ? "smtp.zoho.in" : "smtp.zoho.com";
+    const transporter = nodemailer.createTransport({
+      pool: true,
+      maxConnections: 2,
+      host: smtpHost,
+      port: 465,
+      secure: true,
+      auth: {
+        type: "OAuth2",
+        user: oauth.fromEmail,
+        accessToken,
+      },
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
+    });
+    return {
+      verify: () => transporter.verify(),
+      sendOne: async (to, subject, body, attachments = []) => {
+        const html = isLikelyHtml(body);
+        await transporter.sendMail({
+          from,
+          to: stripHeaderNewlines(to),
+          subject: stripHeaderNewlines(subject),
+          text: html ? String(body).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : body,
+          html: html ? body : undefined,
+          attachments: mapNodemailerAttachments(attachments),
+        });
+      },
+      close: () => transporter.close(),
+    };
+  }
+
+  throw new Error('OAuth provider "other" is not supported directly. Choose "google", "zoho", or configure SMTP.');
+}
+
+async function runEmailDispatch({
+  recipients,
+  subject,
+  body,
+  config,
+  ratePerMinute,
+  job,
+  attachments = [],
+  recipientVariables = {},
+}) {
+  let transport;
+  try {
+    transport = await createMailTransportForConfig(config);
+  } catch (setupError) {
+    const errMsg = setupError instanceof Error ? setupError.message : "Email configuration error";
+    const failedDetails = recipients.map((email) => ({
+      email,
+      success: false,
+      error: errMsg,
+    }));
+    if (job) {
+      job.details = failedDetails;
+      job.processedCount = failedDetails.length;
+      job.sentCount = 0;
+      job.failedCount = failedDetails.length;
+      job.status = "failed";
+      job.error = errMsg;
+      job.completedAt = new Date().toISOString();
+    }
+    return { results: failedDetails, fatalError: errMsg };
+  }
+
+  const varsMap = new Map(
+    Object.entries(recipientVariables || {}).map(([k, v]) => [String(k).toLowerCase(), v])
+  );
+  const bodyHtml = isLikelyHtml(body);
+  const delayMs = ratePerMinute > 0 ? Math.round((60 * 1000) / ratePerMinute) : 0;
+  const results = [];
+
+  try {
+    for (let i = 0; i < recipients.length; i += 1) {
+      const email = recipients[i];
+      const vars = varsMap.get(email.toLowerCase()) || {};
+      const personalizedSubject = applyMailMergeTags(subject, email, vars, false);
+      const personalizedBody = applyMailMergeTags(body, email, vars, bodyHtml);
+      try {
+        await transport.sendOne(email, personalizedSubject, personalizedBody, attachments);
+        results.push({ email, success: true });
+      } catch (err) {
+        results.push({
+          email,
+          success: false,
+          error: err instanceof Error ? err.message : "Failed to send email",
+        });
+      }
+
+      if (job) {
+        job.details = results;
+        job.processedCount = results.length;
+        job.sentCount = results.filter((r) => r.success).length;
+        job.failedCount = results.filter((r) => !r.success).length;
+      }
+
+      if (i < recipients.length - 1 && delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  } finally {
+    transport.close();
+  }
+
+  if (job) {
+    job.status = "completed";
+    job.completedAt = new Date().toISOString();
+  }
+
+  return { results, fatalError: null };
+}
+
+router.post(
+  "/emails/send",
+  requirePermission("settings:write"),
+  async (req, res, next) => {
+    try {
+      const parsed = emailSendSchema.parse(req.body);
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+
+      const { contactEmail, emailConfig: storedConfig } = getStoredEmailConfig();
+      const mergedConfig = mergeEmailConfig(parsed.config, storedConfig, contactEmail);
+
+      // Deduplicate & normalize recipients while preserving order
+      const seen = new Set();
+      const uniqueRecipients = [];
+      for (const rawEmail of parsed.recipientEmails) {
+        const clean = rawEmail.trim().toLowerCase();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          uniqueRecipients.push(clean);
+        }
+      }
+
+      const recipients =
+        parsed.mode === "single" ? uniqueRecipients.slice(0, 1) : uniqueRecipients;
+      const ratePerMinute = Math.max(
+        1,
+        Math.min(60, parsed.sendRatePerMinute || mergedConfig.rateLimitSeconds || 20)
+      );
+      const estimatedWaitMs =
+        recipients.length > 1
+          ? (recipients.length - 1) * Math.round((60 * 1000) / ratePerMinute)
+          : 0;
+
+      // For larger / slower batches, run asynchronously so HTTP request never times out
+      if (parsed.mode === "bulk" && estimatedWaitMs > 10000) {
+        const jobId = `EML-${Date.now().toString(36).toUpperCase()}-${crypto
+          .randomBytes(3)
+          .toString("hex")
+          .toUpperCase()}`;
+
+        if (emailJobs.size >= MAX_EMAIL_JOBS) {
+          const oldestKey = emailJobs.keys().next().value;
+          if (oldestKey) emailJobs.delete(oldestKey);
+        }
+
+        const job = {
+          jobId,
+          status: "running",
+          totalCount: recipients.length,
+          processedCount: 0,
+          sentCount: 0,
+          failedCount: 0,
+          details: [],
+          error: null,
+          createdAt: new Date().toISOString(),
+          completedAt: null,
+        };
+        emailJobs.set(jobId, job);
+
+        void runEmailDispatch({
+          recipients,
+          subject: parsed.subject,
+          body: parsed.body,
+          config: mergedConfig,
+          ratePerMinute,
+          job,
+          attachments: parsed.attachments,
+          recipientVariables: parsed.recipientVariables,
+        }).then(async ({ results }) => {
+          const sentCount = results.filter((r) => r.success).length;
+          const failedCount = results.filter((r) => !r.success).length;
+          try {
+            await appendAuditEntry(
+              pool,
+              actor,
+              `Bulk email queued job finished: ${sentCount} sent, ${failedCount} failed`,
+              `mode=${parsed.mode}, provider=${mergedConfig.mode}, leads=${parsed.leadIds.length}`
+            );
+          } catch {
+            // Best-effort audit entry after background dispatch
+          }
+        });
+
+        return res.status(202).json({
+          ok: true,
+          queued: true,
+          jobId,
+          status: job.status,
+          totalCount: job.totalCount,
+          processedCount: 0,
+          sentCount: 0,
+          failedCount: 0,
+          details: [],
+        });
+      }
+
+      const { results, fatalError } = await runEmailDispatch({
+        recipients,
+        subject: parsed.subject,
+        body: parsed.body,
+        config: mergedConfig,
+        ratePerMinute,
+        job: null,
+        attachments: parsed.attachments,
+        recipientVariables: parsed.recipientVariables,
+      });
+
+      const sentCount = results.filter((r) => r.success).length;
+      const failedCount = results.filter((r) => !r.success).length;
+
+      await appendAuditEntry(
+        pool,
+        actor,
+        `Email send (${parsed.mode}): ${sentCount} sent, ${failedCount} failed`,
+        `provider=${mergedConfig.mode}, leads=${parsed.leadIds.length}`
+      );
+
+      if (!fatalError && results.length > 0) {
+        const now = new Date().toISOString();
+        const historyRows = results.map((r, idx) => ({
+          id: `EQM-${Date.now().toString(36).toUpperCase()}-${idx.toString(36).toUpperCase()}-${crypto
+            .randomBytes(2)
+            .toString("hex")
+            .toUpperCase()}`,
+          recipientEmail: r.email,
+          recipientName: "",
+          company: "",
+          contextSummary: parsed.mode === "single" ? "Direct Message" : "Direct Bulk Send",
+          subject: parsed.subject,
+          body: parsed.body,
+          status: r.success ? "sent" : "failed",
+          approved: Boolean(r.success),
+          sourceFile: parsed.mode === "single" ? "Direct Compose" : "Bulk Compose",
+          aiEngine: "manual",
+          error: r.error || "",
+          createdAt: now,
+          sentAt: r.success ? now : "",
+          createdBy: actor,
+        }));
+        try {
+          await insertEmailQueueItems(historyRows);
+        } catch {
+          // Non-fatal if history log insert fails
+        }
+      }
+
+      if (fatalError) {
+        return res.status(400).json({
+          ok: false,
+          error: fatalError,
+          sentCount,
+          failedCount,
+          details: results,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        queued: false,
+        sentCount,
+        failedCount,
+        details: results,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.get("/emails/jobs/:jobId", requirePermission("settings:write"), (req, res) => {
+  const job = emailJobs.get(String(req.params.jobId || ""));
+  if (!job) {
+    return res.status(404).json({ ok: false, error: "Email dispatch job not found or expired." });
+  }
+  return res.json({ ok: true, ...job });
+});
+
+router.get("/emails/inbox", requirePermission("settings:write"), async (req, res) => {
+  try {
+    await ensureDatabaseReady();
+    const { emailConfig } = getStoredEmailConfig();
+    if (!emailConfig || emailConfig.mode !== "smtp" || !emailConfig.smtp?.username || !emailConfig.smtp?.password) {
+      return res.json({
+        ok: true,
+        connected: false,
+        imapHost: inferImapHost(emailConfig?.smtp?.imapHost || emailConfig?.smtp?.host || "", emailConfig?.smtp?.username || ""),
+        messages: [],
+        notice: "Save SMTP host, username & password in Mail Settings to sync built-in IMAP Inbox.",
+      });
+    }
+
+    const rawHost = emailConfig.smtp.imapHost || emailConfig.smtp.host || "smtp.zoho.com";
+    const imapPort = Number(emailConfig.smtp.imapPort || 993);
+    const limit = Math.max(5, Math.min(40, Number(req.query.limit) || 25));
+    const result = await fetchImapInboxMessages({
+      host: rawHost,
+      port: imapPort,
+      username: emailConfig.smtp.username,
+      password: emailConfig.smtp.password,
+      limit,
+    });
+
+    return res.json({
+      ok: true,
+      connected: true,
+      imapHost: result.imapHost,
+      messages: result.messages,
+    });
+  } catch (error) {
+    return res.json({
+      ok: true,
+      connected: false,
+      messages: [],
+      notice: error instanceof Error ? error.message : "Unable to connect to IMAP Inbox.",
+    });
+  }
+});
+
+router.post("/emails/test", requirePermission("settings:write"), async (req, res) => {
+  try {
+    await ensureDatabaseReady();
+    const parsedConfig = req.body?.config ? emailConfigSchema.parse(req.body.config) : undefined;
+    const { contactEmail, emailConfig: storedConfig } = getStoredEmailConfig();
+    const mergedConfig = mergeEmailConfig(parsedConfig, storedConfig, contactEmail);
+
+    const transport = await createMailTransportForConfig(mergedConfig);
+    try {
+      await transport.verify();
+    } finally {
+      transport.close();
+    }
+
+    let imapConnected = false;
+    let imapNotice = "";
+    if (mergedConfig.mode === "smtp" && mergedConfig.smtp.username && mergedConfig.smtp.password) {
+      try {
+        const rawImapHost = mergedConfig.smtp.imapHost || mergedConfig.smtp.host;
+        await fetchImapInboxMessages({
+          host: rawImapHost,
+          port: Number(mergedConfig.smtp.imapPort || 993),
+          username: mergedConfig.smtp.username,
+          password: mergedConfig.smtp.password,
+          limit: 1,
+        });
+        imapConnected = true;
+      } catch (imapErr) {
+        imapNotice = imapErr instanceof Error ? imapErr.message : "IMAP unavailable";
+      }
+    }
+
+    return res.json({
+      ok: true,
+      mode: mergedConfig.mode,
+      smtpHost: mergedConfig.mode === "smtp" ? mergedConfig.smtp.host : mergedConfig.oauth.provider,
+      imapConnected,
+      imapNotice: imapNotice || undefined,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      ok: false,
+      error: error instanceof Error ? error.message : "Mail connection verification failed.",
+    });
+  }
+});
+
+// =========================================================================
+// AI EXCEL/CSV DRAFTING & PERMISSION-GATED QUEUE
+// =========================================================================
+
+let activeQueueWorker = null;
+
+async function startEmailQueueWorker({ pool, config, ratePerMinute, actor }) {
+  if (activeQueueWorker) {
+    return { alreadyRunning: true, started: false };
+  }
+
+  let transport;
+  try {
+    transport = await createMailTransportForConfig(config);
+  } catch (err) {
+    return {
+      alreadyRunning: false,
+      started: false,
+      error: err instanceof Error ? err.message : "Mail transport setup is incomplete.",
+    };
+  }
+
+  const delayMs = ratePerMinute > 0 ? Math.round((60 * 1000) / ratePerMinute) : 0;
+
+  activeQueueWorker = (async () => {
+    let sentCount = 0;
+    let failedCount = 0;
+    try {
+      while (true) {
+        const { items } = listEmailQueue();
+        // FIFO: listEmailQueue returns newest first, so pick oldest approved queued item
+        const pending = [...items]
+          .reverse()
+          .find((item) => item.status === "queued" && item.approved);
+        if (!pending) break;
+
+        await updateEmailQueueItem(
+          pending.id,
+          { status: "sending", error: "" },
+          { deferSheetSync: true }
+        );
+
+        try {
+          const itemAttachments = queueItemAttachments.get(pending.id) || [];
+          await transport.sendOne(
+            pending.recipientEmail,
+            pending.subject,
+            pending.body,
+            itemAttachments
+          );
+          queueItemAttachments.delete(pending.id);
+          sentCount += 1;
+          await updateEmailQueueItem(
+            pending.id,
+            {
+              status: "sent",
+              approved: true,
+              error: "",
+              sentAt: new Date().toISOString(),
+            },
+            { deferSheetSync: true }
+          );
+        } catch (sendErr) {
+          failedCount += 1;
+          await updateEmailQueueItem(
+            pending.id,
+            {
+              status: "failed",
+              approved: false,
+              error: sendErr instanceof Error ? sendErr.message : "Failed to send",
+            },
+            { deferSheetSync: true }
+          );
+        }
+
+        const remainingApproved = listEmailQueue().items.some(
+          (it) => it.status === "queued" && it.approved
+        );
+        if (remainingApproved && delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+    } finally {
+      transport.close();
+      activeQueueWorker = null;
+      if (sentCount + failedCount > 0) {
+        try {
+          await appendAuditEntry(
+            pool,
+            actor,
+            `Mail Queue finished: ${sentCount} sent, ${failedCount} rejected/failed`,
+            `provider=${config.mode}`
+          );
+        } catch {
+          // Best-effort audit entry
+        }
+      }
+    }
+  })();
+
+  return { alreadyRunning: false, started: true };
+}
+
+const aiDraftContactSchema = z.object({
+  email: z.string().trim().email().max(254),
+  name: z.string().trim().max(120).optional().default(""),
+  company: z.string().trim().max(140).optional().default(""),
+  role: z.string().trim().max(100).optional().default(""),
+  industry: z.string().trim().max(100).optional().default(""),
+  city: z.string().trim().max(80).optional().default(""),
+  notes: z.string().trim().max(500).optional().default(""),
+  extraFields: z.record(z.string(), z.string()).optional(),
+});
+
+const aiDraftRequestSchema = z.object({
+  contacts: z.array(aiDraftContactSchema).min(1, "At least one valid contact row is required").max(250),
+  campaignGoal: z.string().trim().max(500).optional().default(""),
+  tone: z.enum(["professional", "concise", "warm"]).optional().default("professional"),
+  sourceFile: z.string().trim().max(160).optional().default(""),
+  autoSend: z.boolean().optional().default(false),
+  config: emailConfigSchema.optional(),
+  sendRatePerMinute: z.number().int().min(1).max(60).optional(),
+  attachments: z.array(emailAttachmentSchema).max(5).optional().default([]),
+});
+
+router.get("/emails/queue", requirePermission("settings:write"), async (_req, res, next) => {
+  try {
+    await ensureDatabaseReady();
+    const { items, stats } = listEmailQueue();
+    return res.json({
+      ok: true,
+      stats,
+      items,
+      workerRunning: Boolean(activeQueueWorker),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/emails/ai-draft", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const parsed = aiDraftRequestSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    // Deduplicate contacts by normalized email
+    const seen = new Set();
+    const uniqueContacts = [];
+    for (const c of parsed.contacts) {
+      const cleanEmail = c.email.trim().toLowerCase();
+      if (!seen.has(cleanEmail)) {
+        seen.add(cleanEmail);
+        uniqueContacts.push({ ...c, email: cleanEmail });
+      }
+    }
+
+    const drafts = await generatePersonalizedDrafts(uniqueContacts, {
+      campaignGoal: parsed.campaignGoal,
+      tone: parsed.tone,
+    });
+
+    const now = new Date().toISOString();
+    const itemsToInsert = drafts.map((d, idx) => ({
+      id: `EQM-${Date.now().toString(36).toUpperCase()}-${idx.toString(36).toUpperCase()}-${crypto
+        .randomBytes(2)
+        .toString("hex")
+        .toUpperCase()}`,
+      recipientEmail: d.recipientEmail,
+      recipientName: d.recipientName,
+      company: d.company,
+      contextSummary: d.contextSummary,
+      subject: d.subject,
+      body: d.body,
+      status: "queued",
+      approved: Boolean(parsed.autoSend),
+      sourceFile: parsed.sourceFile,
+      aiEngine: d.aiEngine,
+      error: "",
+      createdAt: now,
+      sentAt: "",
+      createdBy: actor,
+    }));
+
+    await insertEmailQueueItems(itemsToInsert);
+    registerQueueItemAttachments(
+      itemsToInsert.map((i) => i.id),
+      parsed.attachments
+    );
+
+    let autoSendNotice = "";
+    if (parsed.autoSend) {
+      const { contactEmail, emailConfig: storedConfig } = getStoredEmailConfig();
+      const mergedConfig = mergeEmailConfig(parsed.config, storedConfig, contactEmail);
+      const ratePerMinute = Math.max(
+        1,
+        Math.min(60, parsed.sendRatePerMinute || mergedConfig.rateLimitSeconds || 20)
+      );
+      const workerRes = await startEmailQueueWorker({
+        pool,
+        config: mergedConfig,
+        ratePerMinute,
+        actor,
+      });
+      if (workerRes.error) {
+        autoSendNotice = `Drafts queued, but auto-send paused: ${workerRes.error}`;
+      }
+    }
+
+    await appendAuditEntry(
+      pool,
+      actor,
+      `AI drafted ${itemsToInsert.length} email${itemsToInsert.length === 1 ? "" : "s"} (${
+        parsed.autoSend ? "auto-send ON" : "awaiting permission"
+      })`,
+      parsed.sourceFile || "Excel/CSV Upload"
+    );
+
+    const { items, stats } = listEmailQueue();
+    return res.json({
+      ok: true,
+      createdCount: itemsToInsert.length,
+      autoSendStarted: Boolean(parsed.autoSend && !autoSendNotice),
+      warning: autoSendNotice || undefined,
+      stats,
+      items,
+      workerRunning: Boolean(activeQueueWorker),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const queueItemPatchSchema = z.object({
+  subject: z.string().trim().min(1).max(200).optional(),
+  body: z.string().trim().min(1).max(100000).optional(),
+  action: z.enum(["reject", "requeue"]).optional(),
+});
+
+router.patch("/emails/queue/:id", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    const body = queueItemPatchSchema.parse(req.body);
+    await ensureDatabaseReady();
+
+    const patch = {};
+    if (body.subject !== undefined) patch.subject = body.subject;
+    if (body.body !== undefined) patch.body = body.body;
+    if (body.action === "reject") {
+      patch.status = "rejected";
+      patch.approved = false;
+      patch.error = "Rejected by operator";
+    } else if (body.action === "requeue") {
+      patch.status = "queued";
+      patch.approved = false;
+      patch.error = "";
+    }
+
+    const updated = await updateEmailQueueItem(id, patch);
+    if (!updated) {
+      return res.status(404).json({ ok: false, error: "Queued email not found." });
+    }
+    const { items, stats } = listEmailQueue();
+    return res.json({ ok: true, item: updated, stats, items, workerRunning: Boolean(activeQueueWorker) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const queueBulkActionSchema = z.object({
+  ids: z.array(z.string().trim().min(1).max(80)).max(500).optional(),
+  config: emailConfigSchema.optional(),
+  sendRatePerMinute: z.number().int().min(1).max(60).optional(),
+  attachments: z.array(emailAttachmentSchema).max(5).optional(),
+});
+
+router.post("/emails/queue/approve", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const parsed = queueBulkActionSchema.parse(req.body || {});
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const { contactEmail, emailConfig: storedConfig } = getStoredEmailConfig();
+    const mergedConfig = mergeEmailConfig(parsed.config, storedConfig, contactEmail);
+    const ratePerMinute = Math.max(
+      1,
+      Math.min(60, parsed.sendRatePerMinute || mergedConfig.rateLimitSeconds || 20)
+    );
+
+    // Verify mail transport credentials BEFORE approving/dispatching so drafts stay safe on config error
+    try {
+      const testTransport = await createMailTransportForConfig(mergedConfig);
+      testTransport.close();
+    } catch (setupErr) {
+      return res.status(400).json({
+        ok: false,
+        error: setupErr instanceof Error ? setupErr.message : "Mail transport settings are incomplete.",
+      });
+    }
+
+    const approvedCount = await approveEmailQueueItems(parsed.ids);
+    if (approvedCount === 0) {
+      const { items, stats } = listEmailQueue();
+      return res.json({ ok: true, approvedCount: 0, stats, items, workerRunning: Boolean(activeQueueWorker) });
+    }
+
+    if (parsed.attachments && parsed.attachments.length > 0) {
+      const { items: latestItems } = listEmailQueue();
+      const targetIds = latestItems
+        .filter((it) => it.status === "queued" && it.approved)
+        .map((it) => it.id);
+      registerQueueItemAttachments(targetIds, parsed.attachments);
+    }
+
+    const workerRes = await startEmailQueueWorker({
+      pool,
+      config: mergedConfig,
+      ratePerMinute,
+      actor,
+    });
+    if (workerRes.error) {
+      return res.status(400).json({ ok: false, error: workerRes.error });
+    }
+
+    await appendAuditEntry(
+      pool,
+      actor,
+      `Approved ${approvedCount} queued email${approvedCount === 1 ? "" : "s"} for sending`,
+      `rate=${ratePerMinute}/min`
+    );
+
+    const { items, stats } = listEmailQueue();
+    return res.json({
+      ok: true,
+      approvedCount,
+      stats,
+      items,
+      workerRunning: Boolean(activeQueueWorker),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/emails/queue/reject", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const parsed = queueBulkActionSchema.parse(req.body || {});
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const rejectedCount = await rejectPendingEmailQueueItems(parsed.ids);
+    if (rejectedCount > 0) {
+      await appendAuditEntry(
+        pool,
+        actor,
+        `Rejected ${rejectedCount} queued email${rejectedCount === 1 ? "" : "s"}`,
+        "Mail Queue"
+      );
+    }
+
+    const { items, stats } = listEmailQueue();
+    return res.json({ ok: true, rejectedCount, stats, items, workerRunning: Boolean(activeQueueWorker) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/emails/queue/:id", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    await ensureDatabaseReady();
+    await deleteEmailQueueItem(id);
+    const { items, stats } = listEmailQueue();
+    return res.json({ ok: true, stats, items, workerRunning: Boolean(activeQueueWorker) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete("/emails/queue", requirePermission("settings:write"), async (_req, res, next) => {
+  try {
+    await ensureDatabaseReady();
+    const removedCount = await clearEmailQueueHistory();
+    const { items, stats } = listEmailQueue();
+    return res.json({ ok: true, removedCount, stats, items, workerRunning: Boolean(activeQueueWorker) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// =========================================================================
+// BULK TEMPLATE QUEUEING & DESIGNER SAVED TEMPLATES
+// =========================================================================
+
+const templateQueueSchema = z.object({
+  contacts: z
+    .array(aiDraftContactSchema)
+    .min(1, "At least one valid contact row is required")
+    .max(500),
+  subject: z.string().trim().min(1, "Subject is required").max(200),
+  body: z.string().trim().min(1, "Email body is required").max(150000),
+  templateName: z.string().trim().max(120).optional().default("HTML Template"),
+  sourceFile: z.string().trim().max(160).optional().default(""),
+  autoSend: z.boolean().optional().default(false),
+  config: emailConfigSchema.optional(),
+  sendRatePerMinute: z.number().int().min(1).max(60).optional(),
+  attachments: z.array(emailAttachmentSchema).max(5).optional().default([]),
+});
+
+router.post(
+  "/emails/template-queue",
+  requirePermission("settings:write"),
+  async (req, res, next) => {
+    try {
+      const parsed = templateQueueSchema.parse(req.body);
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+
+      const seen = new Set();
+      const uniqueContacts = [];
+      for (const c of parsed.contacts) {
+        const cleanEmail = c.email.trim().toLowerCase();
+        if (!seen.has(cleanEmail)) {
+          seen.add(cleanEmail);
+          uniqueContacts.push({ ...c, email: cleanEmail });
+        }
+      }
+
+      const bodyHtml = isLikelyHtml(parsed.body);
+      const now = new Date().toISOString();
+      const attachmentSuffix =
+        parsed.attachments.length > 0
+          ? ` • ${parsed.attachments.length} attachment${parsed.attachments.length === 1 ? "" : "s"}`
+          : "";
+
+      const itemsToInsert = uniqueContacts.map((c, idx) => {
+        const renderedSubject = applyMailMergeTags(parsed.subject, c.email, c, false);
+        const renderedBody = applyMailMergeTags(parsed.body, c.email, c, bodyHtml);
+        return {
+          id: `EQM-${Date.now().toString(36).toUpperCase()}-${idx.toString(36).toUpperCase()}-${crypto
+            .randomBytes(2)
+            .toString("hex")
+            .toUpperCase()}`,
+          recipientEmail: c.email,
+          recipientName: c.name || "",
+          company: c.company || "",
+          contextSummary: `${parsed.templateName}${attachmentSuffix}`,
+          subject: renderedSubject,
+          body: renderedBody,
+          status: "queued",
+          approved: Boolean(parsed.autoSend),
+          sourceFile: parsed.sourceFile || "Spreadsheet Template Campaign",
+          aiEngine: "template",
+          error: "",
+          createdAt: now,
+          sentAt: "",
+          createdBy: actor,
+        };
+      });
+
+      await insertEmailQueueItems(itemsToInsert);
+      registerQueueItemAttachments(
+        itemsToInsert.map((i) => i.id),
+        parsed.attachments
+      );
+
+      let autoSendNotice = "";
+      if (parsed.autoSend) {
+        const { contactEmail, emailConfig: storedConfig } = getStoredEmailConfig();
+        const mergedConfig = mergeEmailConfig(parsed.config, storedConfig, contactEmail);
+        const ratePerMinute = Math.max(
+          1,
+          Math.min(60, parsed.sendRatePerMinute || mergedConfig.rateLimitSeconds || 20)
+        );
+        const workerRes = await startEmailQueueWorker({
+          pool,
+          config: mergedConfig,
+          ratePerMinute,
+          actor,
+        });
+        if (workerRes.error) {
+          autoSendNotice = `Queued ${itemsToInsert.length} template messages, but auto-send paused: ${workerRes.error}`;
+        }
+      }
+
+      await appendAuditEntry(
+        pool,
+        actor,
+        `Queued ${itemsToInsert.length} template email${itemsToInsert.length === 1 ? "" : "s"} (${
+          parsed.autoSend ? "auto-send ON" : "awaiting permission"
+        })`,
+        parsed.sourceFile || parsed.templateName
+      );
+
+      const { items, stats } = listEmailQueue();
+      return res.json({
+        ok: true,
+        createdCount: itemsToInsert.length,
+        autoSendStarted: Boolean(parsed.autoSend && !autoSendNotice),
+        warning: autoSendNotice || undefined,
+        stats,
+        items,
+        workerRunning: Boolean(activeQueueWorker),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+const emailTemplateSaveSchema = z.object({
+  id: z.string().trim().max(80).optional(),
+  name: z.string().trim().min(1, "Template name is required").max(120),
+  category: z.string().trim().max(60).optional().default("Custom"),
+  subject: z.string().trim().min(1, "Subject is required").max(200),
+  htmlBody: z.string().trim().min(1, "HTML template body is required").max(150000),
+  accentColor: z.string().trim().max(32).optional().default("#0369a1"),
+});
+
+router.get("/emails/templates", requirePermission("settings:write"), async (_req, res, next) => {
+  try {
+    await ensureDatabaseReady();
+    const templates = listEmailTemplates();
+    return res.json({ ok: true, templates });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post("/emails/templates", requirePermission("settings:write"), async (req, res, next) => {
+  try {
+    const parsed = emailTemplateSaveSchema.parse(req.body);
+    const pool = await ensureDatabaseReady();
+    const actor = req.adminUser?.email || "Admin Desk";
+
+    const id =
+      parsed.id && parsed.id.trim()
+        ? parsed.id.trim()
+        : `EMT-${Date.now().toString(36).toUpperCase()}-${crypto
+            .randomBytes(2)
+            .toString("hex")
+            .toUpperCase()}`;
+
+    const existing = listEmailTemplates().find((t) => t.id === id);
+    const saved = await saveEmailTemplateRow({
+      id,
+      name: parsed.name,
+      category: parsed.category,
+      subject: parsed.subject,
+      htmlBody: parsed.htmlBody,
+      accentColor: parsed.accentColor,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+      createdBy: existing?.createdBy || actor,
+    });
+
+    await appendAuditEntry(pool, actor, `Saved email template "${saved.name}"`, saved.id);
+    return res.json({ ok: true, template: saved, templates: listEmailTemplates() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete(
+  "/emails/templates/:id",
+  requirePermission("settings:write"),
+  async (req, res, next) => {
+    try {
+      const id = String(req.params.id || "").trim();
+      const pool = await ensureDatabaseReady();
+      const actor = req.adminUser?.email || "Admin Desk";
+      await deleteEmailTemplateRow(id);
+      await appendAuditEntry(pool, actor, "Deleted email template", id);
+      return res.json({ ok: true, templates: listEmailTemplates() });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
 
 router.delete("/visitors/:sessionId", requirePermission("visitors:write"), async (req, res, next) => {
   try {

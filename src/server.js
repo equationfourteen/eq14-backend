@@ -80,6 +80,7 @@ app.use(
 
 const standardJsonParser = express.json({ limit: "64kb" });
 const docsJsonParser = express.json({ limit: "512kb" });
+const emailJsonParser = express.json({ limit: "12mb" });
 app.use((req, res, next) => {
   if (
     req.path === "/api/admin/storage/upload" ||
@@ -89,6 +90,9 @@ app.use((req, res, next) => {
     req.path === "/api/admin/crm/import"
   ) {
     return next();
+  }
+  if (req.path === "/api/admin/emails/send" || req.path.startsWith("/api/admin/emails/")) {
+    return emailJsonParser(req, res, next);
   }
   if (
     req.path === "/api/admin/docs" ||

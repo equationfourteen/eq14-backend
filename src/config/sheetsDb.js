@@ -121,6 +121,7 @@ export const TABLE_SCHEMAS = {
     "rate_limit_seconds",
     "maintenance_banner",
     "maintenance_message",
+    "email_config",
   ],
   audit_log: ["id", "timestamp", "actor", "action", "target"],
   visitor_sessions: [
@@ -211,6 +212,34 @@ export const TABLE_SCHEMAS = {
     "assigned_to_name",
     "assigned_to_email",
   ],
+  email_queue: [
+    "id",
+    "recipient_email",
+    "recipient_name",
+    "company",
+    "context_summary",
+    "subject",
+    "body",
+    "status",
+    "approved",
+    "source_file",
+    "ai_engine",
+    "error",
+    "created_at",
+    "sent_at",
+    "created_by",
+  ],
+  email_templates: [
+    "id",
+    "name",
+    "category",
+    "subject",
+    "html_body",
+    "accent_color",
+    "created_at",
+    "updated_at",
+    "created_by",
+  ],
 };
 
 // Internal table keys stay stable for API compatibility; only the Google Sheet
@@ -218,6 +247,8 @@ export const TABLE_SCHEMAS = {
 const SHEET_TAB_NAMES = {
   general_inquiries: "Contact Message",
   crm_leads: "CRM Leads",
+  email_queue: "Email Queue",
+  email_templates: "Email Templates",
 };
 
 function sheetTab(tabName) {
